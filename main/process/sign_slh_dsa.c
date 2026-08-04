@@ -17,6 +17,7 @@ void slh_dsa_key_gen_process(void* process_ptr)
     ASSERT_CURRENT_MESSAGE(process, "slh_dsa_key_gen");
     ASSERT_KEYCHAIN_UNLOCKED_BY_MESSAGE_SOURCE(process);
     GET_MSG_PARAMS(process);
+    gui_activity_t* act = NULL;
 
     uint8_t bytes[32];
     size_t bytes_len = 0;
@@ -25,6 +26,11 @@ void slh_dsa_key_gen_process(void* process_ptr)
         jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, "Expected 32-byte seed");
         goto cleanup;
     }
+
+    // Static "still working" label - keygen here has no per-step progress callback,
+    // so this is just enough to show the device hasn't frozen/died.
+    const char* keygen_message[] = { "Keygen", "Please wait..." };
+    act = display_message_activity(keygen_message, 2);
 
     uint8_t sha512_out[64];
     mbedtls_sha512(bytes, 32, sha512_out, 0);
@@ -72,6 +78,10 @@ void slh_dsa_key_gen_process(void* process_ptr)
     jade_process_reply_to_message_bytes(&process->ctx, sk, sizeof(sk));
 
 cleanup:
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+    if (act) gui_set_current_activity_ex(act, true);
+#pragma GCC diagnostic pop
     return;
 }
 
@@ -159,7 +169,7 @@ void sign_slh_dsa_process(void* process_ptr)
     // NOTE: pk_root fingerprint check disabled for testing - keygen makes random
     // keys while signing uses a hardcoded key, so the roots never match.
     // Signatures made with a mismatched cache WILL NOT VERIFY!
-    if (0 && storage_get_slh_leaves(is_standard, leaves, leaves_len, &leaves_written)
+    if (storage_get_slh_leaves(is_standard, leaves, leaves_len, &leaves_written)
         && leaves_written == leaves_len
         /* && !memcmp(leaves, sk_bytes + 3 * prm.n, prm.n) */) {
         top_leaves = leaves + prm.n;

@@ -145,7 +145,8 @@ void __wrap_abort(void);
 #include "./xmss/utils.c"
 #include "./xmss/wots.c"
 #include "./xmss/xmss_commons.c"
-#include "./xmss/xmss_core.c"
+// #include "./xmss/xmss_core.c"     // naive reference: rebuilds the whole (sub)tree from scratch on every sign
+#include "./xmss/xmss_core_fast.c"    // BDS: caches auth path, incrementally updated per sign
 #include "./xmss/xmss.c"
 #include "./process/update_pinserver.c"
 #ifdef CONFIG_ETH_USE_OPENETH

@@ -11,10 +11,12 @@
 #include "slh_sys.h"
 
 // Comment to make it multithread
-#define CONFIG_FREERTOS_UNICORE 1
+// #define SLH_DSA_FORCE_UNICORE 1
 
 #include <sdkconfig.h>
-#ifndef CONFIG_FREERTOS_UNICORE
+#if defined(CONFIG_FREERTOS_NUMBER_OF_CORES) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1 \
+    && !defined(SLH_DSA_FORCE_UNICORE)
+#define SLH_DSA_MULTICORE 1
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "../jade_tasks.h"
@@ -179,7 +181,7 @@ static void slhi_wots_pk_from_sig(slh_var_t *var, uint8_t *pk, const uint8_t *si
 /* === Compute the root of a Merkle subtree of WOTS+ public keys. */
 /* Algorithm 9: slhi_xmss_node(SK.seed, i, z, PK.seed, ADRS) */
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SLH_DSA_MULTICORE
 
 /* Work pool for parallel WOTS chain building across both ESP32 cores.
  * Workers pull the next free chain index from the shared counter, so the
@@ -240,7 +242,7 @@ static void slh_wots_pkgen_chains(slh_var_t *var, uint8_t *tmp, uint32_t len,
   }
 }
 
-#endif /* !CONFIG_FREERTOS_UNICORE */
+#endif /* SLH_DSA_MULTICORE */
 
 static void slhi_xmss_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z)
 {
@@ -249,7 +251,7 @@ static void slhi_xmss_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z
   int p;
   uint8_t *h0, h[SLH_MAX_HP][SLH_MAX_N];
   uint8_t tmp[SLH_MAX_LEN * SLH_MAX_N];
-#ifdef CONFIG_FREERTOS_UNICORE
+#ifndef SLH_DSA_MULTICORE
   uint8_t *sk;
 #endif
   size_t n = prm->n;
@@ -274,7 +276,7 @@ static void slhi_xmss_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z
 
       /* === Generate a WOTS+ public key. */
       /* Algorithm 6: wots_PKgen(SK.seed, PK.seed, ADRS) */
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SLH_DSA_MULTICORE
       slh_wots_pkgen_chains(var, tmp, len, w1);
 #else
       sk = tmp;
@@ -487,7 +489,7 @@ static void slhi_fors_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z
   }
 }
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SLH_DSA_MULTICORE
 
 /* Work pool for parallel FORS signing: the k trees are independent, each
  * writes its own n*(1+a) slice of the signature. Workers pull the next
@@ -533,7 +535,7 @@ static void slh_fors_trees_secondary(void *arg)
   vTaskDelete(NULL);
 }
 
-#endif /* !CONFIG_FREERTOS_UNICORE */
+#endif /* SLH_DSA_MULTICORE */
 
 /* === Generates a FORS signature. */
 /* Algorithm 16: slhi_fors_sign(md, SK.seed, PK.seed, ADRS) */
@@ -546,7 +548,7 @@ static size_t slhi_fors_sign(slh_var_t *var, uint8_t *sf, const uint8_t *md)
 
   base_2b(vi, md, prm->a, prm->k);
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SLH_DSA_MULTICORE
   slh_fors_pool_t pool;
   memcpy(&pool.var, var, sizeof(slh_var_t));
   pool.var.adrs = &pool.var.t_adrs; /* re-point ADRS into the clone */

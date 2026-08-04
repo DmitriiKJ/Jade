@@ -3,7 +3,12 @@
 #include "../jade_tasks.h"
 
 // Comment to make it multithread
-#define CONFIG_FREERTOS_UNICORE 1
+// #define SHRINCS_WOTS_FORCE_UNICORE 1
+
+#if defined(CONFIG_FREERTOS_NUMBER_OF_CORES) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1 \
+    && !defined(SHRINCS_WOTS_FORCE_UNICORE)
+#define SHRINCS_WOTS_MULTICORE 1
+#endif
 
 void base_w(const uint8_t* message, uint8_t* out_buffer) 
 {
@@ -45,7 +50,7 @@ void chain(const uint8_t* m, uint32_t start, uint32_t steps, SHA256_CTX* hash_ct
     }
 }
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SHRINCS_WOTS_MULTICORE
 
 typedef struct {
     const uint8_t* sk_seed;
@@ -94,7 +99,7 @@ static void wots_pk_chain_secondary(void* arg)
     vTaskDelete(NULL);
 }
 
-#endif // !CONFIG_FREERTOS_UNICORE
+#endif // SHRINCS_WOTS_MULTICORE
 
 void wots_pk_gen(const uint8_t* sk_seed, SHA256_CTX* hash_ctx, uint8_t* adrs, uint32_t keypair, uint32_t sf, uint8_t* out)
 {
@@ -114,7 +119,7 @@ void wots_pk_gen(const uint8_t* sk_seed, SHA256_CTX* hash_ctx, uint8_t* adrs, ui
 
     uint8_t pk[L][N];
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SHRINCS_WOTS_MULTICORE
     wots_pk_chain_ctx_t sctx = {
         .sk_seed       = sk_seed,
         .hash_ctx      = hash_ctx,
@@ -179,7 +184,7 @@ void wots_pk_gen(const uint8_t* sk_seed, SHA256_CTX* hash_ctx, uint8_t* adrs, ui
     sha256_finalize(&ctx, out);
 }
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SHRINCS_WOTS_MULTICORE
 
 typedef struct {
     const SHA256_CTX* ctx_base; // read-only: hash_ctx||adrs||message, cloned each iteration
@@ -235,7 +240,7 @@ static void wots_grind_secondary(void* arg)
     vTaskDelete(NULL);
 }
 
-#endif // !CONFIG_FREERTOS_UNICORE
+#endif // SHRINCS_WOTS_MULTICORE
 
 uint32_t wots_grind(const uint8_t* message, uint32_t message_len, SHA256_CTX* hash_ctx, uint8_t* adrs, uint32_t keypair, uint8_t* msg_out, uint32_t sf, uint32_t swn, shrincs_progress_cb cb, void *cb_ud, uint16_t prog_start, uint16_t prog_end)
 {
@@ -260,7 +265,7 @@ uint32_t wots_grind(const uint8_t* message, uint32_t message_len, SHA256_CTX* ha
     bool primary_found = false;
     uint8_t primary_msg[L];
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SHRINCS_WOTS_MULTICORE
     // Dual-core: secondary task takes odd ctrs, primary takes even ctrs
     wots_grind_ctx_t pctx = {
         .ctx_base       = &ctx_base,
@@ -391,7 +396,7 @@ uint32_t wots_grind(const uint8_t* message, uint32_t message_len, SHA256_CTX* ha
 
     if (primary_found) memcpy(msg_out, primary_msg, L);
 
-#endif // CONFIG_FREERTOS_UNICORE
+#endif // SHRINCS_WOTS_MULTICORE
 
     mbedtls_sha256_free(&ctx_base);
     return result_ctr;
