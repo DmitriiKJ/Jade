@@ -129,6 +129,7 @@ void __wrap_abort(void);
 #include "./shrincs/wots_c.c"
 #include "./shrincs/xmss.c"
 #endif
+#include "./pq_hw_sha.c"
 #include "./slh_dsa/sha2_256.c"
 #include "./slh_dsa/sha2_512.c"
 #include "./slh_dsa/sha3_api.c"
@@ -137,6 +138,7 @@ void __wrap_abort(void);
 #include "./slh_dsa/slh_prehash.c"
 #include "./slh_dsa/slh_sha2.c"
 #include "./slh_dsa/slh_shake.c"
+#include "./pq_bench.c"
 #include "./xmss/fips202.c"
 #include "./xmss/hash_address.c"
 #include "./xmss/hash.c"
