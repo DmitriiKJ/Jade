@@ -111,7 +111,7 @@ uint32_t shrincs_sign_stateful(const uint8_t* message, uint32_t message_len, Sec
     setTreeAddress(adrs, 0, 0);
     // Progress split: SHRINCS_B auth path (W=256, 141 wots_pk_gen calls) dominates time.
     // SHRINCS_L grinding (4M iters) dominates. Allocate accordingly.
-#if defined(SHRINCS_B) || defined(SHRINCS_B32)
+#if defined(SHRINCS_B) || defined(SHRINCS_B32) || defined(SHRINCS_W16)
     wots_sign(message, message_len, sk->seed, sk->prf, sk->pk.seed, sk->pk.root, &hash_ctx, adrs, q, 1, 0, swn, out + N, cb, cb_userdata, 0, 30);
     uxmss_auth_path(sk->seed, &hash_ctx, adrs, q, out + N + WOTS_SIGN_LEN, cb, cb_userdata, 30, 1000, leaf_cache);
 #else // SHRINCS_L: grinding dominates

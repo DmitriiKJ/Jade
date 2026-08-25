@@ -111,15 +111,8 @@ static unsigned int wots_lengths_from_ctr(const xmss_params *params,
 }
 
 #ifdef XMSS_WOTS_GRIND_MULTICORE
-/*
- * Second-core grinding worker: same scheme as shrincs' wots_grind_secondary()
- * in main/shrincs/wots_c.c - claims a disjoint stride of counters (start_ctr,
- * start_ctr+step, ...), and stops as soon as either it finds a match or the
- * primary core signals (via 'found') that it already found one.
- * 'result_lengths' is a buffer private to this worker (owned by the caller's
- * stack frame) so there is no data race with the primary core's own 'lengths'
- * output buffer.
- */
+/* Second-core grinding worker: claims a disjoint stride of counters and stops
+ * as soon as it or the primary finds a match. */
 typedef struct {
     const xmss_params *params;
     const unsigned char *msg;
@@ -146,9 +139,7 @@ static void xmss_wots_grind_secondary(void *arg)
         }
         if (wots_lengths_from_ctr(ctx->params, ctx->result_lengths, ctx->msg, ctr)
                 == ctx->params->wots_target_sum) {
-            // Write the result BEFORE the flag: RELEASE here pairs with the
-            // primary's ACQUIRE, so the primary only ever observes a fully
-            // written result once it sees found == 1.
+            // Write the result BEFORE the flag (RELEASE pairs with primary's ACQUIRE).
             ctx->result_ctr = ctr;
             __atomic_store_n(&ctx->found, 1, __ATOMIC_RELEASE);
             break;
@@ -161,15 +152,8 @@ static void xmss_wots_grind_secondary(void *arg)
 #endif // XMSS_WOTS_GRIND_MULTICORE
 
 /*
- * WOTS+C grinding: finds the smallest counter for which the base_w message
- * digits sum to the fixed target. The matching chain lengths are written to
- * 'lengths' and the counter is returned.
- *
- * On dual-core targets this is split across both cores: this core searches
- * even counters, a secondary task searches odd counters, and whichever finds
- * a match first signals the other to stop. Falls back to a plain serial
- * search if the secondary task can't be created, or on single-core targets
- * (eg. qemu).
+ * WOTS+C grinding: finds the smallest counter whose base_w digits sum to the
+ * fixed target. Split across both cores (even/odd counters) when available.
  */
 static uint32_t xmss_wots_grind(const xmss_params *params, int *lengths,
                            const unsigned char *msg)
@@ -215,10 +199,7 @@ static uint32_t xmss_wots_grind(const xmss_params *params, int *lengths,
         }
     }
 
-    // Block until the secondary task has fully exited: guarantees no further
-    // access to 'sctx' (which lives on this stack frame) or 'secondary_lengths'
-    // from the other core after we return, and acts as the synchronization
-    // barrier that makes reading sctx.result_* below safe.
+    // Block until the secondary has exited: 'sctx' lives on this stack frame.
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
     if (!primary_found && sctx.found) {
@@ -239,86 +220,6 @@ static uint32_t xmss_wots_grind(const xmss_params *params, int *lengths,
 #endif // XMSS_WOTS_GRIND_MULTICORE
 }
 
-#ifdef XMSS_WOTS_GRIND_MULTICORE
-/*
- * Chain-generation worker, shared by wots_pkgen(), s_wots_sign() and
- * s_wots_pk_from_sig(): the wots_len chain positions are fully independent
- * (distinct output slice, distinct chain address), so both cores just pull
- * the next unclaimed index from a shared atomic counter until none are left
- * - self-balancing, same scheme as shrincs' wots_pk_chain_worker() in
- * main/shrincs/wots_c.c.
- */
-typedef struct {
-    const xmss_params *params;
-    unsigned char *out;
-    const unsigned char *in;
-    const unsigned char *pub_seed;
-    uint32_t addr_base[8];      // full address as set by the caller (layer/tree/type/ots
-                                 // already filled in) - only the chain sub-field is ever
-                                 // overwritten below, so a plain copy is enough.
-    const unsigned int *start;
-    const unsigned int *steps;
-    volatile uint32_t next_i;
-    TaskHandle_t primary_handle;
-} xmss_wots_chain_ctx_t;
-
-static void xmss_wots_chain_worker(xmss_wots_chain_ctx_t *ctx, uint32_t addr[8])
-{
-    uint32_t i;
-    while ((i = __atomic_fetch_add(&ctx->next_i, 1, __ATOMIC_RELAXED)) < ctx->params->wots_len) {
-        set_chain_addr(addr, i);
-        gen_chain(ctx->params, ctx->out + i*ctx->params->n, ctx->in + i*ctx->params->n,
-                  ctx->start[i], ctx->steps[i], ctx->pub_seed, addr);
-    }
-}
-
-static void xmss_wots_chain_secondary(void *arg)
-{
-    xmss_wots_chain_ctx_t *ctx = (xmss_wots_chain_ctx_t *)arg;
-    uint32_t addr[8];
-    memcpy(addr, ctx->addr_base, sizeof(addr));
-    xmss_wots_chain_worker(ctx, addr);
-    xTaskNotifyGive(ctx->primary_handle);
-    vTaskDelete(NULL);
-}
-#endif // XMSS_WOTS_GRIND_MULTICORE
-
-/*
- * Runs gen_chain() for all wots_len positions (per-position start/steps come
- * from the 'start'/'steps' arrays), split across both cores when available.
- */
-static void xmss_wots_chains(const xmss_params *params,
-                             unsigned char *out, const unsigned char *in,
-                             const unsigned char *pub_seed, uint32_t addr[8],
-                             const unsigned int *start, const unsigned int *steps)
-{
-#ifdef XMSS_WOTS_GRIND_MULTICORE
-    xmss_wots_chain_ctx_t sctx = {
-        .params = params, .out = out, .in = in, .pub_seed = pub_seed,
-        .start = start, .steps = steps, .next_i = 0,
-        .primary_handle = xTaskGetCurrentTaskHandle(),
-    };
-    memcpy(sctx.addr_base, addr, sizeof(sctx.addr_base));
-
-    const BaseType_t task_ret = xTaskCreatePinnedToCore(
-        xmss_wots_chain_secondary, "xmss_chn", 2048, &sctx, JADE_TASK_PRIO_TEMPORARY,
-        NULL, JADE_CORE_SECONDARY);
-
-    // Primary pulls from the same shared counter; if task creation failed it
-    // just ends up doing every position itself.
-    xmss_wots_chain_worker(&sctx, addr);
-
-    if (task_ret == pdPASS) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    }
-#else
-    for (uint32_t i = 0; i < params->wots_len; i++) {
-        set_chain_addr(addr, i);
-        gen_chain(params, out + i*params->n, in + i*params->n, start[i], steps[i], pub_seed, addr);
-    }
-#endif // XMSS_WOTS_GRIND_MULTICORE
-}
-
 /**
  * WOTS key generation. Takes a 32 byte seed for the private key, expands it to
  * a full WOTS private key and computes the corresponding public key.
@@ -326,21 +227,24 @@ static void xmss_wots_chains(const xmss_params *params,
  * and the address of this WOTS key pair.
  *
  * Writes the computed public key to 'pk'.
+ *
+ * NOTE: deliberately serial - parallelization happens one level up, across
+ * whole leaves (see xmss_leaf_pool in xmss_core.c / xmss_core_fast.c).
  */
 void wots_pkgen(const xmss_params *params,
                 unsigned char *pk, const unsigned char *seed,
                 const unsigned char *pub_seed, uint32_t addr[8])
 {
+    uint32_t i;
+
     /* The WOTS+ private key is derived from the seed. */
     expand_seed(params, pk, seed, pub_seed, addr);
 
-    unsigned int start[params->wots_len];
-    unsigned int steps[params->wots_len];
-    for (uint32_t i = 0; i < params->wots_len; i++) {
-        start[i] = 0;
-        steps[i] = params->wots_w - 1;
+    for (i = 0; i < params->wots_len; i++) {
+        set_chain_addr(addr, i);
+        gen_chain(params, pk + i*params->n, pk + i*params->n,
+                  0, params->wots_w - 1, pub_seed, addr);
     }
-    xmss_wots_chains(params, pk, pk, pub_seed, addr, start, steps);
 }
 
 /**
@@ -353,6 +257,7 @@ void s_wots_sign(const xmss_params *params,
                uint32_t addr[8])
 {
     int lengths[params->wots_len];
+    uint32_t i;
     uint32_t ctr;
     /* The signature is laid out as [counter][chain_0]...[chain_{len-1}]. */
     unsigned char *chains = sig + XMSS_WOTS_CTR_BYTES;
@@ -365,13 +270,11 @@ void s_wots_sign(const xmss_params *params,
     /* The WOTS+ private key is derived from the seed. */
     expand_seed(params, chains, seed, pub_seed, addr);
 
-    unsigned int start[params->wots_len];
-    unsigned int steps[params->wots_len];
-    for (uint32_t i = 0; i < params->wots_len; i++) {
-        start[i] = 0;
-        steps[i] = (unsigned int)lengths[i];
+    for (i = 0; i < params->wots_len; i++) {
+        set_chain_addr(addr, i);
+        gen_chain(params, chains + i*params->n, chains + i*params->n,
+                  0, lengths[i], pub_seed, addr);
     }
-    xmss_wots_chains(params, chains, chains, pub_seed, addr, start, steps);
 }
 
 /**
@@ -384,6 +287,7 @@ void s_wots_pk_from_sig(const xmss_params *params, unsigned char *pk,
                       const unsigned char *pub_seed, uint32_t addr[8])
 {
     int lengths[params->wots_len];
+    uint32_t i;
     uint32_t ctr;
     const unsigned char *chains = sig + XMSS_WOTS_CTR_BYTES;
 
@@ -393,11 +297,9 @@ void s_wots_pk_from_sig(const xmss_params *params, unsigned char *pk,
     ctr = (uint32_t)bytes_to_ull(sig, XMSS_WOTS_CTR_BYTES);
     wots_lengths_from_ctr(params, lengths, msg, ctr);
 
-    unsigned int start[params->wots_len];
-    unsigned int steps[params->wots_len];
-    for (uint32_t i = 0; i < params->wots_len; i++) {
-        start[i] = (unsigned int)lengths[i];
-        steps[i] = params->wots_w - 1 - (unsigned int)lengths[i];
+    for (i = 0; i < params->wots_len; i++) {
+        set_chain_addr(addr, i);
+        gen_chain(params, pk + i*params->n, chains + i*params->n,
+                  lengths[i], params->wots_w - 1 - lengths[i], pub_seed, addr);
     }
-    xmss_wots_chains(params, pk, chains, pub_seed, addr, start, steps);
 }

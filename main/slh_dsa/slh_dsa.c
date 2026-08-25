@@ -5,10 +5,13 @@
 
 /* === FIPS 205 Stateless Hash-Based Digital Signature Standard */
 
+#include <stdlib.h>
+
 #include "slh_dsa.h"
 #include "slh_adrs.h"
 #include "slh_var.h"
 #include "slh_sys.h"
+#include "../utils/malloc_ext.h"
 
 // Comment to make it multithread
 // #define SLH_DSA_FORCE_UNICORE 1
@@ -181,120 +184,137 @@ static void slhi_wots_pk_from_sig(slh_var_t *var, uint8_t *pk, const uint8_t *si
 /* === Compute the root of a Merkle subtree of WOTS+ public keys. */
 /* Algorithm 9: slhi_xmss_node(SK.seed, i, z, PK.seed, ADRS) */
 
-#ifdef SLH_DSA_MULTICORE
-
-/* Work pool for parallel WOTS chain building across both ESP32 cores.
- * Workers pull the next free chain index from the shared counter, so the
- * load self-balances if one core is slowed (eg. GUI repaints on core 1). */
-typedef struct
+/* Computes a single XMSS-subtree leaf: top-layer cache lookup, or a full
+ * WOTS+ pkgen (all chains + h_t combine). */
+static void slhi_xmss_leaf(slh_var_t *var, uint8_t *leaf_out, uint32_t i)
 {
-  slh_var_t var;             /* private context clone for the secondary core */
-  uint8_t *tmp;              /* shared output: chain k writes tmp + k*n */
-  uint32_t len;
-  uint32_t w1;
-  volatile uint32_t next_k;  /* shared work counter */
-  TaskHandle_t primary_handle;
-} slh_chain_pool_t;
+  const slh_param_t *prm = var->prm;
+  size_t n = prm->n;
 
-static void slh_wots_chains_pull(slh_var_t *var, slh_chain_pool_t *pool)
-{
-  const size_t n = var->prm->n;
-  uint32_t k;
-  while ((k = __atomic_fetch_add(&pool->next_k, 1, __ATOMIC_RELAXED)) < pool->len)
+  if (var->at_top_layer && var->top_leaves != NULL)
+  {
+    /* top-layer tree leaves are precomputed at keygen: just look up */
+    memcpy(leaf_out, var->top_leaves + i * n, n);
+    return;
+  }
+
+  uint8_t tmp[SLH_MAX_LEN * SLH_MAX_N];
+  size_t len = get_len(prm);
+  uint32_t w1 = (1 << prm->lg_w) - 1;
+  uint8_t *sk = tmp;
+
+  adrs_set_key_pair_address(var, i);
+
+  /* === Generate a WOTS+ public key. */
+  /* Algorithm 6: wots_PKgen(SK.seed, PK.seed, ADRS) */
+  for (uint32_t k = 0; k < len; k++)
   {
     adrs_set_chain_address(var, k);
-    var->prm->wots_chain(var, pool->tmp + k * n, pool->w1);
+    prm->wots_chain(var, sk, w1);
+    sk += n;
+  }
+
+  adrs_set_type_and_clear_not_kp(var, ADRS_WOTS_PK);
+  prm->h_t(var, leaf_out, tmp, len * n);
+
+  if (var->capture_leaves != NULL)
+  {
+    memcpy(var->capture_leaves + i * n, leaf_out, n);
   }
 }
 
-static void slh_wots_chains_secondary(void *arg)
+#ifdef SLH_DSA_MULTICORE
+
+/* Leaf pool: both cores pull the next unclaimed leaf from a shared atomic
+ * counter (self-balancing - JADE_CORE_SECONDARY also does GUI work). */
+typedef struct
 {
-  slh_chain_pool_t *pool = (slh_chain_pool_t *)arg;
-  slh_wots_chains_pull(&pool->var, pool);
+  slh_var_t var;             /* private context clone for the secondary core */
+  uint8_t *leaves;           /* leaves[pos*n..] for local pos; absolute index = i_base+pos */
+  uint32_t i_base;
+  uint32_t count;
+  volatile uint32_t next_pos;
+  TaskHandle_t primary_handle;
+} slh_leaf_pool_t;
+
+static void slh_leaf_pool_pull(slh_var_t *var, slh_leaf_pool_t *pool)
+{
+  const size_t n = var->prm->n;
+  uint32_t pos;
+  while ((pos = __atomic_fetch_add(&pool->next_pos, 1, __ATOMIC_RELAXED)) < pool->count)
+  {
+    slhi_xmss_leaf(var, pool->leaves + (size_t)pos * n, pool->i_base + pos);
+  }
+}
+
+static void slh_leaf_pool_secondary(void *arg)
+{
+  slh_leaf_pool_t *pool = (slh_leaf_pool_t *)arg;
+  slh_leaf_pool_pull(&pool->var, pool);
   xTaskNotifyGive(pool->primary_handle);
   vTaskDelete(NULL);
 }
 
-/* Builds all len WOTS chains of one keypair into tmp, using both cores */
-static void slh_wots_pkgen_chains(slh_var_t *var, uint8_t *tmp, uint32_t len,
-                                  uint32_t w1)
+#endif /* SLH_DSA_MULTICORE */
+
+/* Fills leaves[0..count*n) with the leaves for absolute indices
+ * [i_base, i_base+count), split across both cores when available. */
+static void slh_compute_leaves(slh_var_t *var, uint8_t *leaves, uint32_t i_base, uint32_t count)
 {
-  slh_chain_pool_t pool;
+#ifdef SLH_DSA_MULTICORE
+  slh_leaf_pool_t pool;
   memcpy(&pool.var, var, sizeof(slh_var_t));
   pool.var.adrs = &pool.var.t_adrs; /* re-point ADRS into the clone */
-  pool.var.prog_cb = NULL;          /* progress reported by primary only */
-  pool.tmp = tmp;
-  pool.len = len;
-  pool.w1 = w1;
-  pool.next_k = 0;
+  pool.var.prog_cb = NULL;          /* progress reported by primary only, if at all */
+  pool.leaves = leaves;
+  pool.i_base = i_base;
+  pool.count = count;
+  pool.next_pos = 0;
   pool.primary_handle = xTaskGetCurrentTaskHandle();
 
   const BaseType_t ret = xTaskCreatePinnedToCore(
-      slh_wots_chains_secondary, "slh_chn", 2048, &pool,
+      /* slhi_xmss_leaf() puts a 2144B buffer on this stack - 3072 overflows it. */
+      slh_leaf_pool_secondary, "slh_leaf", 6144, &pool,
       JADE_TASK_PRIO_TEMPORARY, NULL, JADE_CORE_SECONDARY);
 
-  /* Primary pulls from the same pool; does all chains if task create failed */
-  slh_wots_chains_pull(var, &pool);
+  /* Primary pulls from the same pool; computes every leaf if task create failed */
+  slh_leaf_pool_pull(var, &pool);
 
   if (ret == pdPASS)
   {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
   }
+#else
+  for (uint32_t pos = 0; pos < count; pos++)
+  {
+    slhi_xmss_leaf(var, leaves + (size_t)pos * var->prm->n, i_base + pos);
+  }
+#endif
 }
-
-#endif /* SLH_DSA_MULTICORE */
 
 static void slhi_xmss_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z)
 {
   const slh_param_t *prm = var->prm;
-  uint32_t j, k, w1;
+  uint32_t j, k;
   int p;
   uint8_t *h0, h[SLH_MAX_HP][SLH_MAX_N];
-  uint8_t tmp[SLH_MAX_LEN * SLH_MAX_N];
-#ifndef SLH_DSA_MULTICORE
-  uint8_t *sk;
-#endif
   size_t n = prm->n;
-  size_t len = get_len(prm);
 
   p = -1;
   i <<= z;
-  w1 = (1 << prm->lg_w) - 1;
-  for (j = 0; j < (1u << z); j++)
+
+  /* Leaves are independent, so precompute them all before the sequential merge. */
+  const uint32_t count = 1u << z;
+  /* DRAM: plain malloc() would put this in spiram, which both cores then hit. */
+  uint8_t *leaves = JADE_MALLOC_DRAM((size_t)count * n);
+  slh_compute_leaves(var, leaves, i, count);
+
+  for (j = 0; j < count; j++)
   {
     h0 = p >= 0 ? h[p] : node;
     p++;
 
-    if (var->at_top_layer && var->top_leaves != NULL)
-    {
-      /* top-layer tree leaves are precomputed at keygen: just look up */
-      memcpy(h0, var->top_leaves + i * n, n);
-    }
-    else
-    {
-      adrs_set_key_pair_address(var, i);
-
-      /* === Generate a WOTS+ public key. */
-      /* Algorithm 6: wots_PKgen(SK.seed, PK.seed, ADRS) */
-#ifdef SLH_DSA_MULTICORE
-      slh_wots_pkgen_chains(var, tmp, len, w1);
-#else
-      sk = tmp;
-      for (k = 0; k < len; k++)
-      {
-        adrs_set_chain_address(var, k);
-        prm->wots_chain(var, sk, w1);
-        sk += n;
-      }
-#endif
-      adrs_set_type_and_clear_not_kp(var, ADRS_WOTS_PK);
-      prm->h_t(var, h0, tmp, len * n);
-
-      if (var->capture_leaves != NULL)
-      {
-        memcpy(var->capture_leaves + i * n, h0, n);
-      }
-    }
+    memcpy(h0, leaves + (size_t)j * n, n);
 
     /* this slhi_xmss_node() implementation is non-recursive */
     for (k = 0; (j >> k) & 1; k++)
@@ -308,6 +328,8 @@ static void slhi_xmss_node(slh_var_t *var, uint8_t *node, uint32_t i, uint32_t z
     }
     i++; /* advance index */
   }
+
+  free(leaves);
 }
 
 /* === Generate an XMSS signature. */

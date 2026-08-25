@@ -51,8 +51,8 @@ void shrincs_key_gen_process(void* process_ptr)
     // Add zeros
     sha256_add_to_ctx(&hash_ctx, adrs, 32);
     sha256_add_to_ctx(&hash_ctx, adrs, 16);
-    
-    uint8_t pk_sf[N]; 
+
+    uint8_t pk_sf[N];
     uxmss_root(sha512_out, &hash_ctx, adrs, pk_sf, leaves + N);
 
     // Prefix with pk_root as the cache fingerprint, and persist to NVS
