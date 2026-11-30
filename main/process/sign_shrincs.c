@@ -1,16 +1,39 @@
 #ifndef AMALGAMATED_BUILD
 #include "../jade_assert.h"
 #include "../process.h"
+#include "../shrincs/shrincs.h"
+#include "../storage.h"
 #include "../ui.h"
 #include "../utils/cbor_rpc.h"
 #include "../wallet.h"
 #include "process_utils.h"
-#include "../shrincs/shrincs.h"
-#include "../storage.h"
 #include "utils/malloc_ext.h"
 #include <mbedtls/sha512.h>
 
-bool show_sign_shrincs_activity(const char* message);
+#define SHRINCS_DEFAULT_SHAPE SHR_FXMSS_SHAPE_UNBALANCED
+#define SHRINCS_DEFAULT_DEPTH 255
+
+static void jade_progress_adapter(uint16_t current, void* userdata)
+{
+    shrincs_progress_t* sp = (shrincs_progress_t*)userdata;
+    update_shrincs_progress(sp, 1000, current);
+}
+
+static uint8_t* load_cache(const bool stateful, const uint8_t* root, const size_t len, uint8_t** blob)
+{
+    const size_t blob_len = SHR_N + len;
+    size_t written = 0;
+
+    *blob = JADE_MALLOC(blob_len);
+    const bool loaded = stateful ? storage_get_shrincs_leaves(*blob, blob_len, &written)
+                                 : storage_get_shrincs_top_leaves(*blob, blob_len, &written);
+
+    if (!loaded || written != blob_len || memcmp(*blob, root, SHR_N)) {
+        JADE_LOGW("No matching shrincs %s leaf cache - signing without", stateful ? "stateful" : "stateless");
+        return NULL;
+    }
+    return *blob + SHR_N;
+}
 
 void shrincs_key_gen_process(void* process_ptr)
 {
@@ -18,64 +41,84 @@ void shrincs_key_gen_process(void* process_ptr)
     ASSERT_CURRENT_MESSAGE(process, "shrincs_key_gen");
     ASSERT_KEYCHAIN_UNLOCKED_BY_MESSAGE_SOURCE(process);
     GET_MSG_PARAMS(process);
+
     gui_activity_t* act = NULL;
+    shrincs_progress_t shrincs = {};
+    uint8_t* sf_blob = NULL;
+    uint8_t* sl_blob = NULL;
 
     uint8_t bytes[32];
     size_t bytes_len = 0;
-    rpc_get_bytes("bytes", 32, &params, bytes, &bytes_len);
+    rpc_get_bytes("bytes", sizeof(bytes), &params, bytes, &bytes_len);
     if (bytes_len == 0) {
         jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, "Expected 32-byte seed");
         goto cleanup;
     }
 
-    // Static "still working" label - keygen here has no per-step progress callback,
-    // so this is just enough to show the device hasn't frozen/died.
-    const char* keygen_message[] = { "Keygen", "Please wait..." };
-    act = display_message_activity(keygen_message, 2);
-
-    uint8_t sha512_out[64];
-    mbedtls_sha512(bytes, 32, sha512_out, 0);
-
-    // Capture the stateful-tree leaves: [pk_root(N) || leaves((HSF+1) * N)]
-    const size_t leaves_len = N + (HSF + 1) * N;
-    uint8_t* leaves = JADE_MALLOC(leaves_len);
-
-    // shrincs_restore(sha512_out, &pk, &sk, &state, leaves + N);
-
-    uint8_t adrs[32] = {0};
-
-    SHA256_CTX hash_ctx;
-    mbedtls_sha256_init(&hash_ctx);
-
-    sha256_add_to_ctx(&hash_ctx, sha512_out + 2*N, N);
-    // Add zeros
-    sha256_add_to_ctx(&hash_ctx, adrs, 32);
-    sha256_add_to_ctx(&hash_ctx, adrs, 16);
-
-    uint8_t pk_sf[N];
-    uxmss_root(sha512_out, &hash_ctx, adrs, pk_sf, leaves + N);
-
-    // Prefix with pk_root as the cache fingerprint, and persist to NVS
-    memcpy(leaves, pk_sf, N);
-    if (!storage_set_shrincs_leaves(leaves, leaves_len)) {
-        JADE_LOGE("Failed to persist shrincs leaf cache");
+    size_t shape = SHRINCS_DEFAULT_SHAPE;
+    size_t depth = SHRINCS_DEFAULT_DEPTH;
+    rpc_get_sizet("shape", &params, &shape);
+    rpc_get_sizet("depth", &params, &depth);
+    const uint8_t structure[2] = { (uint8_t)shape, (uint8_t)depth };
+    if (shape > 0xff || depth > SHR_FXMSS_HEIGHT || !shr_fxmss_structure_valid(structure)) {
+        jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, "Invalid tree shape or depth");
+        goto cleanup;
     }
-    free(leaves);
 
-    jade_process_reply_to_message_bytes(&process->ctx, pk_sf, 16);
+    bool multicore = true;
+    rpc_get_boolean("multicore", &params, &multicore);
+
+    act = make_shrincs_progress_activity("Keygen", "Please wait", &shrincs);
+    gui_set_current_activity(act);
+
+    uint8_t seed[64];
+    mbedtls_sha512(bytes, bytes_len, seed, 0);
+
+    const size_t sf_cache_len = shr_fxmss_cache_size(structure);
+    if (sf_cache_len) {
+        sf_blob = JADE_MALLOC(SHR_N + sf_cache_len);
+    }
+    sl_blob = JADE_MALLOC(SHR_N + SHR_SL_CACHE_SIZE);
+
+    uint8_t seckey[SHR_SECKEY_SIZE];
+    uint8_t pubkey[SHR_PUBKEY_SIZE];
+
+    shr_set_multicore(multicore);
+    const bool keygen_ok = shr_keygen(seed, structure, seckey, pubkey, sf_blob ? sf_blob + SHR_N : NULL,
+        sl_blob + SHR_N, jade_progress_adapter, &shrincs);
+    shr_set_multicore(true);
+
+    if (!keygen_ok) {
+        jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Keygen failed");
+        goto cleanup;
+    }
+
+    memcpy(sl_blob, pubkey + SHR_N, SHR_N);
+    bool stored = storage_set_shrincs_seckey(seckey, sizeof(seckey))
+        && storage_set_shrincs_top_leaves(sl_blob, SHR_N + SHR_SL_CACHE_SIZE);
+    if (sf_blob) {
+        memcpy(sf_blob, pubkey + 2 * SHR_N, SHR_N);
+        stored = stored && storage_set_shrincs_leaves(sf_blob, SHR_N + sf_cache_len);
+    }
+    if (!stored) {
+        jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Failed to persist shrincs key");
+        goto cleanup;
+    }
+
+    jade_process_reply_to_message_bytes(&process->ctx, pubkey, sizeof(pubkey));
+    JADE_LOGI("Success");
 
 cleanup:
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
-    if (act) gui_set_current_activity_ex(act, true);
+    free(sf_blob);
+    free(sl_blob);
+    free_shrincs_progress(&shrincs);
+    if (act) {
+        gui_set_current_activity_ex(act, true);
+    }
 #pragma GCC diagnostic pop
     return;
-}
-
-static void jade_progress_adapter(uint16_t current, void* userdata)
-{
-    shrincs_progress_t* sp = (shrincs_progress_t*)userdata;
-    update_shrincs_progress(sp, 1000, current);
 }
 
 void sign_shrincs_process(void* process_ptr)
@@ -85,99 +128,143 @@ void sign_shrincs_process(void* process_ptr)
     ASSERT_KEYCHAIN_UNLOCKED_BY_MESSAGE_SOURCE(process);
     GET_MSG_PARAMS(process);
 
-    uint8_t* sig_output = NULL;
     gui_activity_t* act = NULL;
     shrincs_progress_t shrincs = {};
+    uint8_t* sig_output = NULL;
+    uint8_t* sf_blob = NULL;
+    uint8_t* sl_blob = NULL;
 
     uint8_t message[32];
     size_t msg_len = 0;
-    // rpc_get_string_ptr("message", &params, &message, &msg_len);
-    rpc_get_bytes("message", 32, &params, message, &msg_len);
+    rpc_get_bytes("message", sizeof(message), &params, message, &msg_len);
     if (msg_len == 0) {
         jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, "Missing message");
         goto cleanup;
     }
 
-    uint64_t swn;
-    rpc_get_uint64_t("swn", &params, &swn);
-
-    // rpc_get_bip32_path("path", &params, path, max_path_len, &path_len);
-
-    char msg_display[MAX_DISPLAY_MESSAGE_LEN];
-    if (msg_len < MAX_DISPLAY_MESSAGE_LEN) {
-        snprintf(msg_display, sizeof(msg_display), "%.*s", (int)msg_len, message);
-    } else {
-        snprintf(msg_display, sizeof(msg_display), "%.*s...", (int)sizeof(msg_display) - 4, message);
+    uint64_t state_ctr = 0;
+    const uint64_t* p_state_ctr = NULL;
+    if (rpc_has_field_data("state_ctr", &params)) {
+        if (!rpc_get_uint64_t("state_ctr", &params, &state_ctr)) {
+            jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, "Invalid state counter");
+            goto cleanup;
+        }
+        p_state_ctr = &state_ctr;
     }
 
-    // if (!show_sign_shrincs_activity(msg_display)) {
-    //     jade_process_reject_message(process, CBOR_RPC_USER_CANCELLED, "User declined");
-    //     goto cleanup;
-    // }
+    bool use_cache = true;
+    bool multicore = true;
+    rpc_get_boolean("use_cache", &params, &use_cache);
+    rpc_get_boolean("multicore", &params, &multicore);
 
-    size_t written = 0;
+    uint8_t seckey[SHR_SECKEY_SIZE];
+    size_t seckey_len = 0;
+    if (!storage_get_shrincs_seckey(seckey, sizeof(seckey), &seckey_len) || seckey_len != sizeof(seckey)) {
+        jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, "No shrincs key - run shrincs_key_gen first");
+        goto cleanup;
+    }
+    const uint8_t* sl_root = seckey + 3 * SHR_N;
+    const uint8_t* structure = seckey + 4 * SHR_N;
+    const uint8_t* sf_root = seckey + 4 * SHR_N + 2;
 
     act = make_shrincs_progress_activity("Signing", "Please wait", &shrincs);
     gui_set_current_activity(act);
 
-    uint8_t sk_bytes[96];
-    int ret = wally_hex_to_bytes("0517400a7d4f5a532d4f34b077182caf1a79e406404e29a7feed94aa546330ac00ae2c282f33b319d83b705b4b5487c618311f77a5283cf39aabaf35dc3dfd79918fd17d889f34eb76a99a0c93a2015eda5a08dc47d1e05d0d4d816f72e78e27", sk_bytes, sizeof(sk_bytes), &written);
+    uint64_t leaf_index;
+    uint8_t leaf_height;
+    const bool stateful = shr_sf_leaf_select(structure, p_state_ctr, &leaf_index, &leaf_height);
 
-    if (ret != WALLY_OK || written != 96) {
+    const size_t sf_cache_len = shr_fxmss_cache_size(structure);
+    uint8_t* sf_cache = NULL;
+    const uint8_t* sl_cache = NULL;
+    if (use_cache) {
+        if (!stateful) {
+            sl_cache = load_cache(false, sl_root, SHR_SL_CACHE_SIZE, &sl_blob);
+        } else if (sf_cache_len) {
+            sf_cache = load_cache(true, sf_root, sf_cache_len, &sf_blob);
+        }
+    }
+
+    const bool advances_cache = sf_cache && shr_fxmss_cache_is_stateful(structure);
+    if (advances_cache && shr_fxmss_cache_next_leaf(sf_cache) != state_ctr) {
+        char errmsg[96];
+        snprintf(errmsg, sizeof(errmsg), "BDS cache is at counter %llu, not %llu",
+            (unsigned long long)shr_fxmss_cache_next_leaf(sf_cache), (unsigned long long)state_ctr);
+        jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, errmsg);
+        goto cleanup;
+    }
+
+    sig_output = JADE_MALLOC(shr_sig_size(seckey, p_state_ctr));
+
+    shr_set_multicore(multicore);
+    const size_t sig_len = shr_sign(message, msg_len, NULL, 0, seckey, p_state_ctr, NULL, sig_output, sf_cache,
+        sl_cache, jade_progress_adapter, &shrincs);
+    shr_set_multicore(true);
+
+    if (!sig_len) {
         jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Sign failed");
         goto cleanup;
     }
 
-    State state;
-    state.q = 0;
-    state.valid = 1;
-
-    const size_t sig_len = N + WOTS_SIGN_LEN + (state.q + 1) * N;
-
-    SecretKey sk;
-    memcpy(sk.seed,     sk_bytes,         N);
-    memcpy(sk.prf,      sk_bytes + N,     N);
-    memcpy(sk.sf,       sk_bytes + N * 2, N);
-    memcpy(sk.sl,       sk_bytes + N * 3, N);
-    memcpy(sk.pk.seed,  sk_bytes + N * 4, N);
-    memcpy(sk.pk.root,  sk_bytes + N * 5, N);
-
-    // Try to load the stateful-tree leaf cache saved at keygen.
-    // NOTE: pk_root fingerprint check disabled for testing - keygen makes random
-    // keys while signing uses a hardcoded key, so the roots never match.
-    // Signatures made with a mismatched cache WILL NOT VERIFY!
-    const size_t leaves_len = N + (HSF + 1) * N;
-    uint8_t* leaves = JADE_MALLOC(leaves_len);
-    const uint8_t* leaf_cache = NULL;
-    size_t leaves_written = 0;
-    if (storage_get_shrincs_leaves(leaves, leaves_len, &leaves_written)
-        && leaves_written == leaves_len
-        /* && !memcmp(leaves, sk.pk.root, N) */) {
-        leaf_cache = leaves + N;
-        JADE_LOGI("Using cached shrincs stateful-tree leaves");
-    } else {
-        JADE_LOGI("No shrincs leaf cache - signing without");
-    }
-
-    sig_output = JADE_MALLOC(sig_len);
-
-    const uint32_t sign_ok = shrincs_sign_stateful((const uint8_t*)message, msg_len, &sk, &state, swn, sig_output, jade_progress_adapter, &shrincs, leaf_cache);
-    free(leaves);
-    if (!sign_ok) {
-        jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Sign failed");
+    // Persist the advanced BDS state before the signature leaves the device.
+    if (advances_cache && !storage_set_shrincs_leaves(sf_blob, SHR_N + sf_cache_len)) {
+        jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Failed to persist BDS state");
         goto cleanup;
     }
 
     jade_process_reply_to_message_bytes(&process->ctx, sig_output, sig_len);
-    JADE_LOGI("Success");
+    JADE_LOGI("Success (%s, cache: %s, multicore: %s)", stateful ? "stateful" : "stateless",
+        (sf_cache || sl_cache) ? "yes" : "no", (multicore && shr_multicore_available()) ? "yes" : "no");
 
 cleanup:
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
-    if (sig_output) free(sig_output);
+    free(sig_output);
+    free(sf_blob);
+    free(sl_blob);
     free_shrincs_progress(&shrincs);
-    if (act) gui_set_current_activity_ex(act, true);
+    if (act) {
+        gui_set_current_activity_ex(act, true);
+    }
 #pragma GCC diagnostic pop
+    return;
+}
+
+void verify_shrincs_process(void* process_ptr)
+{
+    jade_process_t* process = process_ptr;
+    ASSERT_CURRENT_MESSAGE(process, "verify_shrincs");
+    ASSERT_KEYCHAIN_UNLOCKED_BY_MESSAGE_SOURCE(process);
+    GET_MSG_PARAMS(process);
+
+    uint8_t message[32];
+    size_t msg_len = 0;
+    rpc_get_bytes("message", sizeof(message), &params, message, &msg_len);
+
+    const uint8_t* sig = NULL;
+    size_t sig_len = 0;
+    rpc_get_bytes_ptr("signature", &params, &sig, &sig_len);
+    if (msg_len == 0 || !sig || sig_len == 0) {
+        jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, "Expected message and signature");
+        goto cleanup;
+    }
+
+    uint8_t seckey[SHR_SECKEY_SIZE];
+    size_t seckey_len = 0;
+    if (!storage_get_shrincs_seckey(seckey, sizeof(seckey), &seckey_len) || seckey_len != sizeof(seckey)) {
+        jade_process_reject_message(process, CBOR_RPC_BAD_PARAMETERS, "No shrincs key - run shrincs_key_gen first");
+        goto cleanup;
+    }
+
+    uint8_t pubkey[SHR_PUBKEY_SIZE];
+    memcpy(pubkey, seckey + 2 * SHR_N, 2 * SHR_N);
+    memcpy(pubkey + 2 * SHR_N, seckey + 4 * SHR_N + 2, SHR_N);
+
+    uint8_t buf[64];
+    const bool ok = shr_verify(message, msg_len, sig, sig_len, NULL, 0, pubkey);
+    jade_process_reply_to_message_result(&process->ctx, buf, sizeof(buf), &ok, cbor_result_boolean_cb);
+
+cleanup:
     return;
 }
 #endif // AMALGAMATED_BUILD

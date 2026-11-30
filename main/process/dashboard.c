@@ -140,6 +140,7 @@ void sign_tx_process(void* process_ptr);
 #ifndef CONFIG_LIBJADE
 void sign_shrincs_process(void* process_ptr);
 void shrincs_key_gen_process(void* process_ptr);
+void verify_shrincs_process(void* process_ptr);
 #endif
 void sign_slh_dsa_process(void* process_ptr);
 void slh_dsa_key_gen_process(void* process_ptr);
@@ -602,6 +603,9 @@ static void dispatch_message(jade_process_t* process)
         else if (IS_METHOD("shrincs_key_gen"))
         {
             task_function = shrincs_key_gen_process;
+        }
+        else if (IS_METHOD("verify_shrincs")) {
+            task_function = verify_shrincs_process;
         }
 #endif
         else if (IS_METHOD("sign_slh_dsa")) {

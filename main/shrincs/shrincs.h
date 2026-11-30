@@ -1,50 +1,23 @@
-#ifndef SHRINCS_H
-#define SHRINCS_H
+#ifndef SHRINCS_BIP_H
+#define SHRINCS_BIP_H
 
-#include "random.h"
-#include "uxmss.h"
-#include "xmss.h"
-#include "pors_fp.h"
+#include "shr_fxmss.h"
+#include "shr_params.h"
+#include "shr_pool.h"
 
-typedef struct {
-    uint8_t seed[N];
-    uint8_t root[N];
-} PublicKey;
+bool shr_keygen(const uint8_t* seed, const uint8_t* structure, uint8_t* seckey, uint8_t* pubkey, uint8_t* sf_cache,
+    uint8_t* sl_cache, shrincs_progress_cb cb, void* cb_ud);
 
-typedef struct {
-    uint8_t seed[N];
-    uint8_t prf[N];
-    uint8_t sf[N];
-    uint8_t sl[N];
-    PublicKey pk;
-} SecretKey;
+bool shr_sf_leaf_select(const uint8_t* structure, const uint64_t* state_ctr, uint64_t* leaf_index,
+    uint8_t* leaf_height);
 
-typedef struct {
-    uint32_t q;
-    uint32_t valid;
-} State;
+size_t shr_sig_size(const uint8_t* seckey, const uint64_t* state_ctr);
 
-void generate_random_bytes(uint8_t* buffer, size_t length);
+size_t shr_sign(const uint8_t* message, size_t message_len, const uint8_t* ctx, size_t ctx_len,
+    const uint8_t* seckey, const uint64_t* state_ctr, const uint8_t* opt_rand, uint8_t* out, uint8_t* sf_cache,
+    const uint8_t* sl_cache, shrincs_progress_cb cb, void* cb_ud);
 
-void parse_idx(const uint8_t* xof, uint32_t* idx_tree, uint32_t* idx_leaf);
+bool shr_verify(const uint8_t* message, size_t message_len, const uint8_t* sig, size_t sig_len, const uint8_t* ctx,
+    size_t ctx_len, const uint8_t* pubkey);
 
-
-void shrincs_key_gen(PublicKey* out_pk, SecretKey* out_sk, State* out_state);
-
-// leaf_capture: optional buffer of (HSF+1)*N bytes - receives the stateful-tree
-// leaves for later use as a signing cache (or NULL)
-void shrincs_restore(const uint8_t* seed, PublicKey* out_pk, SecretKey* out_sk, State* out_state, uint8_t* leaf_capture);
-
-// leaf_cache: optional cached stateful-tree leaves from shrincs_restore (or NULL)
-uint32_t shrincs_sign_stateful(const uint8_t* message, uint32_t message_len, SecretKey* sk, State* state, uint32_t swn, uint8_t* out, shrincs_progress_cb cb, void *cb_userdata,
-    const uint8_t* leaf_cache);
-
-uint32_t shrincs_sign_stateless(const uint8_t* message, uint32_t message_len, SecretKey* sk, uint32_t swn, uint8_t* out, shrincs_progress_cb cb, void *cb_userdata);
-
-uint32_t shrincs_verify_stateful(const uint8_t* message, uint32_t message_len, const uint8_t* sig, uint32_t sig_len, PublicKey* pk);
-
-uint32_t shrincs_verify_stateless(const uint8_t* message, uint32_t message_len, const uint8_t* sig, PublicKey* pk);
-
-uint32_t shrincs_verify(const uint8_t* message, uint32_t message_len, const uint8_t* sig, uint32_t sig_len, PublicKey* pk);
-
-#endif
+#endif // SHRINCS_BIP_H

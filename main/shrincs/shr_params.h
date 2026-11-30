@@ -1,0 +1,74 @@
+#ifndef SHRINCS_BIP_PARAMS_H
+#define SHRINCS_BIP_PARAMS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef void (*shrincs_progress_cb)(uint16_t value, void* userdata);
+
+#define SHR_N 16u
+
+#define SHR_WOTS_C_CHAIN_BITS 4u
+#define SHR_WOTS_C_CHAIN_COUNT 32u
+#define SHR_WOTS_C_COUNTER_SIZE 2u
+#define SHR_FXMSS_HEIGHT 255u
+
+// Matches shrincs-cpp; the BIP draft has since moved to 8.
+#define SHR_WOTS_C_GRIND_PAD 4u
+
+#define SHR_WOTS_TW_CHAIN_BITS 4u
+#define SHR_WOTS_TW_CHAIN_COUNT1 32u
+#define SHR_WOTS_TW_CHAIN_COUNT2 3u
+#define SHR_WOTS_TW_CHAIN_COUNT (SHR_WOTS_TW_CHAIN_COUNT1 + SHR_WOTS_TW_CHAIN_COUNT2)
+#define SHR_LAYER_COUNT 5u
+#define SHR_XMSS_HEIGHT 9u
+#define SHR_FORS_HEIGHT 13u
+#define SHR_FORS_COUNT 10u
+
+#define SHR_WOTS_C_CHAINS_SIZE (SHR_WOTS_C_CHAIN_COUNT * SHR_N)
+#define SHR_WOTS_C_SIG_SIZE (SHR_WOTS_C_COUNTER_SIZE + SHR_WOTS_C_CHAINS_SIZE)
+#define SHR_WOTS_C_CONSTANT_SUM ((SHR_WOTS_C_CHAIN_COUNT * ((1u << SHR_WOTS_C_CHAIN_BITS) - 1) + 1) >> 1)
+
+#define SHR_WOTS_TW_CHAINS_SIZE (SHR_WOTS_TW_CHAIN_COUNT * SHR_N)
+#define SHR_WOTS_TW_CHECKSUM_MAX (SHR_WOTS_TW_CHAIN_COUNT1 * ((1u << SHR_WOTS_TW_CHAIN_BITS) - 1))
+#define SHR_XMSS_LEAF_COUNT (1u << SHR_XMSS_HEIGHT)
+#define SHR_XMSS_SIG_SIZE (SHR_WOTS_TW_CHAINS_SIZE + SHR_N * SHR_XMSS_HEIGHT)
+#define SHR_HT_SIG_SIZE (SHR_LAYER_COUNT * SHR_XMSS_SIG_SIZE)
+#define SHR_FORS_DIGEST_SIZE ((SHR_FORS_COUNT * SHR_FORS_HEIGHT + 7) >> 3)
+#define SHR_FORS_SIG_SIZE (SHR_FORS_COUNT * SHR_N * (SHR_FORS_HEIGHT + 1))
+#define SHR_TREE_INDEX_BITS (SHR_XMSS_HEIGHT * (SHR_LAYER_COUNT - 1))
+#define SHR_SL_SIG_SIZE (SHR_N + SHR_FORS_SIG_SIZE + SHR_HT_SIG_SIZE)
+
+#define SHR_SEED_SIZE (3 * SHR_N)
+#define SHR_SECKEY_SIZE 82u
+#define SHR_PUBKEY_SIZE 48u
+#define SHR_SIG_SL_SIZE (1 + SHR_SL_SIG_SIZE)
+#define SHR_SIG_SF_SIZE_MIN (1 + SHR_N + 1 + SHR_WOTS_C_SIG_SIZE + SHR_N)
+#define SHR_SIG_SF_SIZE_MAX (1 + SHR_N + 8 + SHR_WOTS_C_SIG_SIZE + SHR_N * SHR_FXMSS_HEIGHT)
+#define SHR_SIG_SIZE_MAX SHR_SIG_SL_SIZE
+
+#define SHR_SL_CACHE_SIZE (SHR_XMSS_LEAF_COUNT * SHR_N)
+
+_Static_assert(SHR_WOTS_C_CHAIN_BITS * SHR_WOTS_C_CHAIN_COUNT == 8 * SHR_N, "WOTS+C chains must cover the digest");
+_Static_assert(SHR_WOTS_C_CONSTANT_SUM == 240, "unexpected WOTS+C constant sum");
+_Static_assert(SHR_SIG_SF_SIZE_MAX < SHR_SIG_SL_SIZE, "stateful signatures must be shorter than stateless ones");
+_Static_assert(SHR_SIG_SL_SIZE == 5777, "unexpected stateless signature size");
+
+#define SHR_FXMSS_SHAPE_UNBALANCED 0x00
+#define SHR_FXMSS_SHAPE_BALANCED 0x01
+
+#define SHR_SL_WOTS_TW_HASH 0x00
+#define SHR_SL_WOTS_TW_PK 0x01
+#define SHR_SL_XMSS_TREE 0x02
+#define SHR_SL_FORS_TREE 0x03
+#define SHR_SL_FORS_ROOTS 0x04
+#define SHR_SL_WOTS_TW_PRF 0x05
+#define SHR_SL_FORS_PRF 0x06
+#define SHR_SF_WOTS_C_HASH 0x10
+#define SHR_SF_WOTS_C_PK 0x11
+#define SHR_SF_FXMSS_TREE 0x12
+#define SHR_SF_WOTS_C_PRF 0x15
+#define SHR_SF_WOTS_C_GRIND 0x16
+
+#endif // SHRINCS_BIP_PARAMS_H

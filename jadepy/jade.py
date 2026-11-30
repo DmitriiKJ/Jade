@@ -1314,12 +1314,37 @@ class JadeAPI:
         params = {'message_file': message_file}
         return self._jadeRpc('sign_message', params)
     
-    def sign_shrincs(self, path, message, swn):
-        params = {'path': path, 'message': message, 'swn': swn}
+    def sign_shrincs(self, message, state_ctr=None, use_cache=True, multicore=True):
+        """
+        Sign with the SHRINCS key made by gen_shrincs_key (benchmarking only).
+
+        state_ctr - counter naming the stateful-tree leaf to sign with, or
+                    None for a stateless signature. Never reuse a counter.
+        use_cache - use the leaf caches saved at key generation.
+        multicore - spread the work over both cores.
+        """
+        params = {'message': message, 'use_cache': use_cache, 'multicore': multicore}
+        if state_ctr is not None:
+            params['state_ctr'] = state_ctr
         return self._jadeRpc('sign_shrincs', params, long_timeout=True)
-    
-    def gen_shrincs_key(self, bytes):
-        params = {'bytes': bytes}
+
+    def verify_shrincs(self, message, signature):
+        """
+        Verify a SHRINCS signature against the key made by gen_shrincs_key.
+        Returns True if it is valid.
+        """
+        params = {'message': message, 'signature': signature}
+        return self._jadeRpc('verify_shrincs', params)
+
+    def gen_shrincs_key(self, bytes, shape=0, depth=255, multicore=True):
+        """
+        Generate and persist a SHRINCS key (benchmarking only), returning the
+        48-byte public key: pk_seed | sl_root | sf_root.
+
+        shape - stateful tree shape: 0 unbalanced, 1 balanced.
+        depth - stateful tree depth.
+        """
+        params = {'bytes': bytes, 'shape': shape, 'depth': depth, 'multicore': multicore}
         return self._jadeRpc('shrincs_key_gen', params, long_timeout=True)
     
     def sign_slh_dsa(self, path, message, is_standard):
