@@ -1,5 +1,12 @@
 #!/usr/bin/env python
-"""Benchmarks SHRINCS (https://github.com/SHRINCS/shrincs-bip) on a Jade."""
+"""
+Benchmarks SHRINCS (https://github.com/SHRINCS/shrincs-bip) on a Jade.
+
+THE FIRMWARE MUST BE BUILT WITH SOFTWARE SHA-256: SET
+CONFIG_MBEDTLS_HARDWARE_SHA=n IN sdkconfig BEFORE BUILDING.
+ESP-IDF ENABLES HARDWARE SHA BY DEFAULT. BOTH CORES THEN QUEUE FOR THE ONE
+SHA PERIPHERAL, SO THE MULTICORE TIMINGS ARE NOT COMPARABLE.
+"""
 
 import argparse
 import time
