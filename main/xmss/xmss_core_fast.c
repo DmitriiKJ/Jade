@@ -10,6 +10,20 @@
 #include "utils.h"
 #include "xmss_commons.h"
 #include "xmss_core.h"
+#include "../utils/malloc_ext.h"
+
+// Comment to make it multithread
+// #define XMSS_LEAF_POOL_FORCE_UNICORE 1
+
+// Self-contained check (not relying on some other amalgamated file having
+// already defined a MULTICORE macro before this one is reached).
+#if defined(CONFIG_FREERTOS_NUMBER_OF_CORES) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1 \
+    && !defined(XMSS_LEAF_POOL_FORCE_UNICORE)
+#define XMSS_LEAF_POOL_MULTICORE 1
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "../jade_tasks.h"
+#endif
 
 typedef struct{
     unsigned char h;
@@ -206,6 +220,102 @@ static int treehash_minheight_on_stack(const xmss_params *params,
     return r;
 }
 
+#ifdef XMSS_LEAF_POOL_MULTICORE
+/* Leaf pool: both cores pull the next unclaimed leaf index from a shared
+ * atomic counter (self-balancing - JADE_CORE_SECONDARY also does GUI work). */
+typedef struct {
+    const xmss_params *params;
+    unsigned char *leaves;       // leaves[k*n .. k*n+n) for local index k
+    const unsigned char *sk_seed;
+    const unsigned char *pub_seed;
+    uint32_t addr_base[8];       // subtree address template (layer/tree only)
+    uint32_t idx_base;           // absolute leaf index for local k=0
+    uint32_t count;
+    volatile uint32_t next_k;
+    xmss_progress_cb cb;         // only ever invoked by the primary-side caller
+    void *cb_userdata;
+    uint32_t progress_offset;
+    uint32_t progress_total;
+    TaskHandle_t primary_handle;
+} xmss_leaf_pool_ctx_t;
+
+static void xmss_leaf_pool_worker(xmss_leaf_pool_ctx_t *ctx, uint32_t ltree_addr[8], uint32_t ots_addr[8],
+                                  int report_progress)
+{
+    uint32_t k;
+    while ((k = __atomic_fetch_add(&ctx->next_k, 1, __ATOMIC_RELAXED)) < ctx->count) {
+        // Reported from the primary only - GUI calls off-core aren't safe.
+        if (report_progress && ctx->cb && (k % 50) == 0) {
+            ctx->cb(ctx->progress_offset + k, ctx->progress_total, ctx->cb_userdata);
+        }
+        const uint32_t idx = ctx->idx_base + k;
+        set_ltree_addr(ltree_addr, idx);
+        set_ots_addr(ots_addr, idx);
+        gen_leaf_wots(ctx->params, ctx->leaves + (size_t)k * ctx->params->n, ctx->sk_seed, ctx->pub_seed,
+                      ltree_addr, ots_addr);
+    }
+}
+
+static void xmss_leaf_pool_secondary(void *arg)
+{
+    xmss_leaf_pool_ctx_t *ctx = (xmss_leaf_pool_ctx_t *)arg;
+    uint32_t ltree_addr[8], ots_addr[8];
+    copy_subtree_addr(ltree_addr, ctx->addr_base);
+    set_type(ltree_addr, 1);
+    copy_subtree_addr(ots_addr, ctx->addr_base);
+    set_type(ots_addr, 0);
+    xmss_leaf_pool_worker(ctx, ltree_addr, ots_addr, 0);
+    xTaskNotifyGive(ctx->primary_handle);
+    vTaskDelete(NULL);
+}
+#endif // XMSS_LEAF_POOL_MULTICORE
+
+/* Fills leaves[0..count*n) for 'count' leaf indices starting at idx_base. */
+static void xmss_compute_leaves(const xmss_params *params, unsigned char *leaves,
+                                const unsigned char *sk_seed, const unsigned char *pub_seed,
+                                const uint32_t subtree_addr[8], uint32_t idx_base, uint32_t count,
+                                uint32_t progress_offset, uint32_t progress_total,
+                                xmss_progress_cb cb, void *cb_userdata)
+{
+    uint32_t ltree_addr[8], ots_addr[8];
+    copy_subtree_addr(ltree_addr, subtree_addr);
+    set_type(ltree_addr, 1);
+    copy_subtree_addr(ots_addr, subtree_addr);
+    set_type(ots_addr, 0);
+
+#ifdef XMSS_LEAF_POOL_MULTICORE
+    xmss_leaf_pool_ctx_t ctx = {
+        .params = params, .leaves = leaves, .sk_seed = sk_seed, .pub_seed = pub_seed,
+        .idx_base = idx_base, .count = count, .next_k = 0,
+        .cb = cb, .cb_userdata = cb_userdata,
+        .progress_offset = progress_offset, .progress_total = progress_total,
+        .primary_handle = xTaskGetCurrentTaskHandle(),
+    };
+    memcpy(ctx.addr_base, subtree_addr, sizeof(ctx.addr_base));
+
+    const BaseType_t task_ret = xTaskCreatePinnedToCore(
+        xmss_leaf_pool_secondary, "xmss_leaf", 3072, &ctx, JADE_TASK_PRIO_TEMPORARY,
+        NULL, JADE_CORE_SECONDARY);
+
+    // Primary pulls from the same counter; does all leaves if task create failed.
+    xmss_leaf_pool_worker(&ctx, ltree_addr, ots_addr, 1);
+
+    if (task_ret == pdPASS) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    }
+#else
+    for (uint32_t k = 0; k < count; k++) {
+        if (cb && (k % 100) == 0) {
+            cb(progress_offset + k, progress_total, cb_userdata);
+        }
+        const uint32_t idx = idx_base + k;
+        set_ltree_addr(ltree_addr, idx);
+        set_ots_addr(ots_addr, idx);
+        gen_leaf_wots(params, leaves + (size_t)k * params->n, sk_seed, pub_seed, ltree_addr, ots_addr);
+    }
+#endif // XMSS_LEAF_POOL_MULTICORE
+}
+
 /**
  * Merkle's TreeHash algorithm. The address only needs to initialize the first 78 bits of addr. Everything else will be set by treehash.
  * Currently only used for key generation.
@@ -214,19 +324,13 @@ static int treehash_minheight_on_stack(const xmss_params *params,
 static void treehash_init(const xmss_params *params,
                           unsigned char *node, int height, int index,
                           bds_state *state, const unsigned char *sk_seed,
-                          const unsigned char *pub_seed, const uint32_t addr[8])
+                          const unsigned char *pub_seed, const uint32_t addr[8],
+                          uint32_t progress_offset, uint32_t progress_total,
+                          xmss_progress_cb cb, void *cb_userdata)
 {
     unsigned int idx = index;
-    // use three different addresses because at this point we use all three formats in parallel
-    uint32_t ots_addr[8] = {0};
-    uint32_t ltree_addr[8] = {0};
+    // Leaf addresses are handled by xmss_compute_leaves().
     uint32_t node_addr[8] = {0};
-    // only copy layer and tree address parts
-    copy_subtree_addr(ots_addr, addr);
-    // type = ots
-    set_type(ots_addr, 0);
-    copy_subtree_addr(ltree_addr, addr);
-    set_type(ltree_addr, 1);
     copy_subtree_addr(node_addr, addr);
     set_type(node_addr, 2);
 
@@ -237,6 +341,7 @@ static void treehash_init(const xmss_params *params,
     unsigned int nodeh;
 
     lastnode = idx+(1<<height);
+    const uint32_t leaf_count = (uint32_t)(1u << height);
 
     for (i = 0; i < params->tree_height-params->bds_k; i++) {
         state->treehash[i].h = i;
@@ -244,11 +349,14 @@ static void treehash_init(const xmss_params *params,
         state->treehash[i].stackusage = 0;
     }
 
+    // DRAM: plain malloc() would put this in spiram, which both cores then hit.
+    unsigned char *leaves = JADE_MALLOC_DRAM((size_t)leaf_count * params->n);
+    xmss_compute_leaves(params, leaves, sk_seed, pub_seed, addr, (uint32_t)index, leaf_count,
+                        progress_offset, progress_total, cb, cb_userdata);
+
     i = 0;
     for (; idx < lastnode; idx++) {
-        set_ltree_addr(ltree_addr, idx);
-        set_ots_addr(ots_addr, idx);
-        gen_leaf_wots(params, stack+stackoffset*params->n, sk_seed, pub_seed, ltree_addr, ots_addr);
+        memcpy(stack+stackoffset*params->n, leaves + (size_t)i*params->n, params->n);
         stacklevels[stackoffset] = 0;
         stackoffset++;
         if (params->tree_height - params->bds_k > 0 && i == 3) {
@@ -274,6 +382,12 @@ static void treehash_init(const xmss_params *params,
             stackoffset--;
         }
         i++;
+    }
+
+    free(leaves);
+
+    if (cb) {
+        cb(progress_offset + (uint32_t)(1u << height), progress_total, cb_userdata);
     }
 
     for (i = 0; i < params->n; i++) {
@@ -564,7 +678,8 @@ int xmss_core_keypair(const xmss_params *params,
     memcpy(pk + params->n, sk + params->index_bytes + 3*params->n, params->n);
 
     // Compute root
-    treehash_init(params, pk, params->tree_height, 0, &state, sk + params->index_bytes, sk + params->index_bytes + 3*params->n, addr);
+    treehash_init(params, pk, params->tree_height, 0, &state, sk + params->index_bytes, sk + params->index_bytes + 3*params->n, addr,
+                  0, 1u << params->tree_height, NULL, NULL);
     // copy root to sk
     memcpy(sk + params->index_bytes + 2*params->n, pk, params->n);
 
@@ -590,6 +705,12 @@ int xmss_core_sign(const xmss_params *params,
     const unsigned char *pub_root = sk + params->index_bytes + 2*params->n;
 
     uint16_t i = 0;
+
+    /* Signing has no large natural iteration count to report fine-grained
+       progress against (unlike keygen's leaf loop), so we just report coarse
+       milestones - this exists so a progress bar doesn't sit frozen at 0%
+       for the whole call. */
+    if (cb) { cb(0, 4, cb_userdata); }
 
     // TODO refactor BDS state not to need separate treehash instances
     bds_state state;
@@ -666,6 +787,8 @@ int xmss_core_sign(const xmss_params *params,
                  sm + params->sig_bytes - params->padding_len - 3*params->n,
                  mlen);
 
+    if (cb) { cb(1, 4, cb_userdata); }
+
     // Start collecting signature
     *smlen = 0;
 
@@ -697,6 +820,8 @@ int xmss_core_sign(const xmss_params *params,
     // Compute WOTS signature
     s_wots_sign(params, sm, msg_h, sk_seed, pub_seed, ots_addr);
 
+    if (cb) { cb(2, 4, cb_userdata); }
+
     sm += params->wots_sig_bytes;
     *smlen += params->wots_sig_bytes;
 
@@ -708,6 +833,8 @@ int xmss_core_sign(const xmss_params *params,
         bds_treehash_update(params, &state, (params->tree_height - params->bds_k) >> 1, sk_seed, pub_seed, ots_addr);
     }
 
+    if (cb) { cb(3, 4, cb_userdata); }
+
     sm += params->tree_height*params->n;
     *smlen += params->tree_height*params->n;
 
@@ -717,16 +844,19 @@ int xmss_core_sign(const xmss_params *params,
     /* Write the updated BDS state back into sk. */
     xmss_serialize_state(params, sk, &state);
 
+    if (cb) { cb(4, 4, cb_userdata); }
+
     return 0;
 }
 
 /*
- * Generates a XMSSMT key pair for a given parameter set.
- * Format sk: [(ceil(h/8) bit) idx || SK_SEED || SK_PRF || root || PUB_SEED]
- * Format pk: [root || PUB_SEED] omitting algo oid.
+ * Shared by xmssmt_core_keypair() and xmssmt_core_seed_keypair(): both expect
+ * SK_SEED/SK_PRF/PUB_SEED to already be written into 'sk' (index bytes zeroed),
+ * and only differ in how those are produced (random vs caller-supplied seed).
  */
-int xmssmt_core_keypair(const xmss_params *params,
-                        unsigned char *pk, unsigned char *sk)
+static int xmssmt_core_seed_keypair_impl(const xmss_params *params,
+                                         unsigned char *pk, unsigned char *sk,
+                                         xmss_progress_cb cb, void *cb_userdata)
 {
     uint32_t addr[8] = {0};
     unsigned int i;
@@ -746,34 +876,77 @@ int xmssmt_core_keypair(const xmss_params *params,
         states[i].next_leaf = 0;
     }
 
-    // Set idx = 0
-    for (i = 0; i < params->index_bytes; i++) {
-        sk[i] = 0;
-    }
-    // Init SK_SEED (params->n byte) and SK_PRF (params->n byte)
-    xmss_randombytes(sk+params->index_bytes, 2*params->n);
-
-    // Init PUB_SEED (params->n byte)
-    xmss_randombytes(sk+params->index_bytes + 3*params->n, params->n);
     // Copy PUB_SEED to public key
     memcpy(pk+params->n, sk+params->index_bytes+3*params->n, params->n);
+
+    const uint32_t leaves_per_layer = 1u << params->tree_height;
+    const uint32_t progress_total = params->d * leaves_per_layer;
 
     // Start with the bottom-most layer
     set_layer_addr(addr, 0);
     // Set up state and compute wots signatures for all but topmost tree root
     for (i = 0; i < params->d - 1; i++) {
         // Compute seed for OTS key pair
-        treehash_init(params, pk, params->tree_height, 0, states + i, sk+params->index_bytes, pk+params->n, addr);
+        treehash_init(params, pk, params->tree_height, 0, states + i, sk+params->index_bytes, pk+params->n, addr,
+                      i * leaves_per_layer, progress_total, cb, cb_userdata);
         set_layer_addr(addr, (i+1));
         s_wots_sign(params, wots_sigs + i*params->wots_sig_bytes, pk, sk + params->index_bytes, pk+params->n, addr);
     }
     // Address now points to the single tree on layer d-1
-    treehash_init(params, pk, params->tree_height, 0, states + i, sk+params->index_bytes, pk+params->n, addr);
+    treehash_init(params, pk, params->tree_height, 0, states + i, sk+params->index_bytes, pk+params->n, addr,
+                  i * leaves_per_layer, progress_total, cb, cb_userdata);
     memcpy(sk + params->index_bytes + 2*params->n, pk, params->n);
 
     xmssmt_serialize_state(params, sk, states);
 
     return 0;
+}
+
+/*
+ * Generates a XMSSMT key pair for a given parameter set.
+ * Format sk: [(ceil(h/8) bit) idx || SK_SEED || SK_PRF || root || PUB_SEED]
+ * Format pk: [root || PUB_SEED] omitting algo oid.
+ */
+int xmssmt_core_keypair(const xmss_params *params,
+                        unsigned char *pk, unsigned char *sk)
+{
+    unsigned int i;
+
+    // Set idx = 0
+    for (i = 0; i < params->index_bytes; i++) {
+        sk[i] = 0;
+    }
+    // Init SK_SEED (params->n byte) and SK_PRF (params->n byte)
+    xmss_randombytes(sk+params->index_bytes, 2*params->n);
+    // Init PUB_SEED (params->n byte)
+    xmss_randombytes(sk+params->index_bytes + 3*params->n, params->n);
+
+    return xmssmt_core_seed_keypair_impl(params, pk, sk, NULL, NULL);
+}
+
+/*
+ * Derives a XMSSMT key pair for a given parameter set (fast/BDS sk layout).
+ * Seed must be 3*n long: SK_SEED || SK_PRF || PUB_SEED.
+ * Format sk: [(ceil(h/8) bit) idx || SK_SEED || SK_PRF || root || PUB_SEED || <BDS state>]
+ * Format pk: [root || PUB_SEED] omitting algo oid.
+ */
+int xmssmt_core_seed_keypair(const xmss_params *params,
+                             unsigned char *pk, unsigned char *sk,
+                             unsigned char *seed,
+                             xmss_progress_cb cb, void *cb_userdata)
+{
+    unsigned int i;
+
+    // Set idx = 0
+    for (i = 0; i < params->index_bytes; i++) {
+        sk[i] = 0;
+    }
+    // SK_SEED || SK_PRF
+    memcpy(sk + params->index_bytes, seed, 2 * params->n);
+    // PUB_SEED
+    memcpy(sk + params->index_bytes + 3*params->n, seed + 2*params->n, params->n);
+
+    return xmssmt_core_seed_keypair_impl(params, pk, sk, cb, cb_userdata);
 }
 
 /**
@@ -808,6 +981,12 @@ int xmssmt_core_sign(const xmss_params *params,
     unsigned char idx_bytes_32[32];
 
     unsigned char *wots_sigs;
+
+    /* Signing has no large natural iteration count to report fine-grained
+       progress against (unlike keygen's leaf loop), so we just report coarse
+       milestones - this exists so a progress bar doesn't sit frozen at 0%
+       for the whole call. */
+    if (cb) { cb(0, 4, cb_userdata); }
 
     // TODO refactor BDS state not to need separate treehash instances
     bds_state states[2*params->d - 1];
@@ -876,6 +1055,8 @@ int xmssmt_core_sign(const xmss_params *params,
                  sm + params->sig_bytes - params->padding_len - 3*params->n,
                  mlen);
 
+    if (cb) { cb(1, 4, cb_userdata); }
+
     // Start collecting signature
     *smlen = 0;
 
@@ -911,6 +1092,8 @@ int xmssmt_core_sign(const xmss_params *params,
 
     // Compute WOTS signature
     s_wots_sign(params, sm, msg_h, sk_seed, pub_seed, ots_addr);
+
+    if (cb) { cb(2, 4, cb_userdata); }
 
     sm += params->wots_sig_bytes;
     *smlen += params->wots_sig_bytes;
@@ -981,10 +1164,14 @@ int xmssmt_core_sign(const xmss_params *params,
         }
     }
 
+    if (cb) { cb(3, 4, cb_userdata); }
+
     memcpy(sm, m, mlen);
     *smlen += mlen;
 
     xmssmt_serialize_state(params, sk, states);
+
+    if (cb) { cb(4, 4, cb_userdata); }
 
     return 0;
 }

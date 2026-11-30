@@ -21,6 +21,15 @@ static void xmss_progress_adapter(uint32_t current, uint32_t total, void* userda
     pq_hw_sha_resume();
 }
 
+/*
+ * TEST/BENCH ONLY: kept in RAM for the life of the firmware session so that
+ * repeated 'sign_xmss' calls walk consecutive leaf indices and actually
+ * exercise BDS's incremental auth-path update, instead of re-running keygen
+ * (or replaying the same leaf) on every call. Not persisted to flash, lost on
+ * reboot, no real key management - do not treat as a real secret key.
+ */
+static uint8_t* s_bench_xmss_sk = NULL;
+
 void xmss_key_gen_process(void* process_ptr)
 {
     jade_process_t* process = process_ptr;
@@ -113,42 +122,57 @@ void sign_xmss_process(void* process_ptr)
     // }
 
     // const char* msg_lines[] = { "Sign message?", msg_display };
-    // if (!await_yesno_activity("SLH-DSA", msg_lines, 2, false, NULL)) {
+    // if (!await_yesno_activity("XMSS", msg_lines, 2, false, NULL)) {
     //     jade_process_reject_message(process, CBOR_RPC_USER_CANCELLED, "User declined");
     //     goto cleanup;
     // }
 
-    size_t written = 0;
-    uint8_t sk_bytes[72];
-    int ret = wally_hex_to_bytes("000000ff00000000b809496f05c121c581b0c7d570a9f7212230654732ee37386867f889755ce3dc2eee098dfb7b52a4042220ab6ff8a702829765a3d900a6359204ef3d352c6023", sk_bytes, sizeof(sk_bytes), &written);
-
-    if (ret != WALLY_OK || written != 72) {
-        jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Sign failed");
+    uint32_t oid = 0x000000ff;
+    xmss_params xparams;
+    if (xmss_parse_oid(&xparams, oid) != 0) {
+        jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Invalid XMSS OID");
         goto cleanup;
+    }
+
+    if (!s_bench_xmss_sk) {
+        JADE_LOGI("Generating benchmark XMSS keypair (first sign_xmss call this session)");
+        const size_t sk_total = XMSS_OID_LEN + (size_t)xparams.sk_bytes;
+        const size_t pk_total = XMSS_OID_LEN + (size_t)xparams.pk_bytes;
+        s_bench_xmss_sk = JADE_MALLOC(sk_total);
+        uint8_t* tmp_pk = JADE_MALLOC(pk_total);
+
+        for (unsigned int i = 0; i < XMSS_OID_LEN; i++) {
+            s_bench_xmss_sk[XMSS_OID_LEN - i - 1] = (oid >> (8 * i)) & 0xFF;
+            tmp_pk[XMSS_OID_LEN - i - 1] = (oid >> (8 * i)) & 0xFF;
+        }
+
+        const uint8_t seed[32] = { 0 }; // fixed test seed - NOT secure, benchmark-only
+        uint8_t sha512_out[64];
+        mbedtls_sha512(seed, sizeof(seed), sha512_out, 0);
+
+        pq_hw_sha_begin();
+        xmssmt_core_seed_keypair(&xparams, tmp_pk + XMSS_OID_LEN, s_bench_xmss_sk + XMSS_OID_LEN,
+                                 sha512_out, NULL, NULL);
+        pq_hw_sha_end();
+        free(tmp_pk);
     }
 
     act = make_progress_bar_activity("Signing", "Please wait", &pb);
     gui_set_current_activity(act);
-
-    uint32_t oid = 0;
-    for (int i = 0; i < XMSS_OID_LEN; i++) {
-        oid |= (uint32_t)sk_bytes[XMSS_OID_LEN - i - 1] << (i * 8);
-    }
-    xmss_params xparams;
-    if (xmss_parse_oid(&xparams, oid) != 0) {
-        jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Invalid OID in secret key");
-        goto cleanup;
-    }
 
     size_t sm_max = (size_t)xparams.sig_bytes + msg_len;
     unsigned long long smlen = 0;
     sig_output = JADE_MALLOC(sm_max);
 
     pq_hw_sha_begin();
-    ret = xmss_core_sign(&xparams, sk_bytes + XMSS_OID_LEN, sig_output, &smlen,
+    const int ret = xmss_core_sign(&xparams, s_bench_xmss_sk + XMSS_OID_LEN, sig_output, &smlen,
                          message, msg_len,
                          xmss_progress_adapter, &pb);
     pq_hw_sha_end();
+    if (ret == -2) {
+        jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Benchmark key exhausted (all leaves signed)");
+        goto cleanup;
+    }
     if (ret != 0) {
         jade_process_reject_message(process, CBOR_RPC_INTERNAL_ERROR, "Sign failed");
         goto cleanup;

@@ -7,6 +7,17 @@
 #include "hash_address.h"
 #include "params.h"
 
+// Comment to make it multithread
+// #define XMSS_WOTS_GRIND_FORCE_UNICORE 1
+
+#if defined(CONFIG_FREERTOS_NUMBER_OF_CORES) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1 \
+    && !defined(XMSS_WOTS_GRIND_FORCE_UNICORE)
+#define XMSS_WOTS_GRIND_MULTICORE 1
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "../jade_tasks.h"
+#endif
+
 /**
  * Helper method for pseudorandom key generation.
  * Expands an n-byte array into a len*n byte array using the `prf_keygen` function.
@@ -99,14 +110,104 @@ static unsigned int wots_lengths_from_ctr(const xmss_params *params,
     return sum;
 }
 
+#ifdef XMSS_WOTS_GRIND_MULTICORE
+/* Second-core grinding worker: claims a disjoint stride of counters and stops
+ * as soon as it or the primary finds a match. */
+typedef struct {
+    const xmss_params *params;
+    const unsigned char *msg;
+    uint32_t start_ctr;
+    uint32_t step;
+    volatile int found;
+    uint32_t result_ctr;
+    int *result_lengths;
+    TaskHandle_t primary_handle;
+} xmss_wots_grind_ctx_t;
+
+static void xmss_wots_grind_secondary(void *arg)
+{
+    xmss_wots_grind_ctx_t *ctx = (xmss_wots_grind_ctx_t *)arg;
+    uint32_t iters = 0;
+
+    for (uint32_t ctr = ctx->start_ctr; ctr <= UINT32_MAX - ctx->step; ctr += ctx->step) {
+        if (__atomic_load_n(&ctx->found, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+        // Yield periodically so the idle task on this core still runs (avoids WDT starvation).
+        if (++iters % 100000 == 0) {
+            vTaskDelay(1);
+        }
+        if (wots_lengths_from_ctr(ctx->params, ctx->result_lengths, ctx->msg, ctr)
+                == ctx->params->wots_target_sum) {
+            // Write the result BEFORE the flag (RELEASE pairs with primary's ACQUIRE).
+            ctx->result_ctr = ctr;
+            __atomic_store_n(&ctx->found, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+
+    xTaskNotifyGive(ctx->primary_handle);
+    vTaskDelete(NULL);
+}
+#endif // XMSS_WOTS_GRIND_MULTICORE
+
 /*
- * WOTS+C grinding: finds the smallest counter for which the base_w message
- * digits sum to the fixed target. The matching chain lengths are written to
- * 'lengths' and the counter is returned.
+ * WOTS+C grinding: finds the smallest counter whose base_w digits sum to the
+ * fixed target. Split across both cores (even/odd counters) when available.
  */
 static uint32_t xmss_wots_grind(const xmss_params *params, int *lengths,
                            const unsigned char *msg)
 {
+#ifdef XMSS_WOTS_GRIND_MULTICORE
+    int secondary_lengths[params->wots_len];
+    xmss_wots_grind_ctx_t sctx = {
+        .params = params,
+        .msg = msg,
+        .start_ctr = 1,
+        .step = 2,
+        .found = 0,
+        .result_lengths = secondary_lengths,
+        .primary_handle = xTaskGetCurrentTaskHandle(),
+    };
+
+    const BaseType_t task_ret = xTaskCreatePinnedToCore(
+        xmss_wots_grind_secondary, "xmss_gnd",
+        4096, &sctx, JADE_TASK_PRIO_TEMPORARY,
+        NULL, JADE_CORE_SECONDARY);
+
+    if (task_ret != pdPASS) {
+        // No secondary core available right now - search serially on this one.
+        for (uint32_t ctr = 0; ctr < UINT32_MAX; ctr++) {
+            if (wots_lengths_from_ctr(params, lengths, msg, ctr) == params->wots_target_sum) {
+                return ctr;
+            }
+        }
+        return 0;
+    }
+
+    uint32_t result_ctr = 0;
+    int primary_found = 0;
+    for (uint32_t ctr = 0; ctr <= UINT32_MAX - 2; ctr += 2) {
+        if (__atomic_load_n(&sctx.found, __ATOMIC_ACQUIRE)) {
+            break; // secondary found it
+        }
+        if (wots_lengths_from_ctr(params, lengths, msg, ctr) == params->wots_target_sum) {
+            result_ctr = ctr;
+            primary_found = 1;
+            __atomic_store_n(&sctx.found, 1, __ATOMIC_RELEASE); // signal secondary to stop
+            break;
+        }
+    }
+
+    // Block until the secondary has exited: 'sctx' lives on this stack frame.
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    if (!primary_found && sctx.found) {
+        memcpy(lengths, secondary_lengths, params->wots_len * sizeof(int));
+        result_ctr = sctx.result_ctr;
+    }
+    return result_ctr;
+#else
     uint32_t ctr;
 
     for (ctr = 0; ctr < UINT32_MAX; ctr++) {
@@ -116,6 +217,7 @@ static uint32_t xmss_wots_grind(const xmss_params *params, int *lengths,
         }
     }
     return 0;
+#endif // XMSS_WOTS_GRIND_MULTICORE
 }
 
 /**
@@ -125,6 +227,9 @@ static uint32_t xmss_wots_grind(const xmss_params *params, int *lengths,
  * and the address of this WOTS key pair.
  *
  * Writes the computed public key to 'pk'.
+ *
+ * NOTE: deliberately serial - parallelization happens one level up, across
+ * whole leaves (see xmss_leaf_pool in xmss_core.c / xmss_core_fast.c).
  */
 void wots_pkgen(const xmss_params *params,
                 unsigned char *pk, const unsigned char *seed,

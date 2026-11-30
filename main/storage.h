@@ -56,6 +56,12 @@ bool storage_get_slh_leaves(bool is_standard, uint8_t* data, size_t len, size_t*
 
 bool storage_set_shrincs_leaves(const uint8_t* data, size_t len);
 bool storage_get_shrincs_leaves(uint8_t* data, size_t len, size_t* written);
+bool storage_set_shrincs_bip_leaves(const uint8_t* data, size_t len);
+bool storage_get_shrincs_bip_leaves(uint8_t* data, size_t len, size_t* written);
+bool storage_set_shrincs_bip_top_leaves(const uint8_t* data, size_t len);
+bool storage_get_shrincs_bip_top_leaves(uint8_t* data, size_t len, size_t* written);
+bool storage_set_shrincs_bip_seckey(const uint8_t* data, size_t len);
+bool storage_get_shrincs_bip_seckey(uint8_t* data, size_t len, size_t* written);
 
 bool storage_set_key_flags(uint8_t flags);
 uint8_t storage_get_key_flags(void);

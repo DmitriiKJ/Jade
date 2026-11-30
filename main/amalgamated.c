@@ -121,6 +121,17 @@ void __wrap_abort(void);
 #include "./process/sign_xmss.c"
 #ifndef CONFIG_LIBJADE
 #include "./process/sign_shrincs.c"
+#include "./process/sign_shrincs_bip.c"
+#endif
+
+// The signature schemes spend nearly all of their time in tight hashing loops,
+// so they can be built for speed while the rest of the firmware stays at -Os.
+#ifdef CONFIG_JADE_PQ_OPTIMIZE_SPEED
+#pragma GCC push_options
+#pragma GCC optimize("O3")
+#endif
+
+#ifndef CONFIG_LIBJADE
 #include "./shrincs/address.c"
 #include "./shrincs/hash.c"
 #include "./shrincs/pors_fp.c"
@@ -128,6 +139,14 @@ void __wrap_abort(void);
 #include "./shrincs/uxmss.c"
 #include "./shrincs/wots_c.c"
 #include "./shrincs/xmss.c"
+#include "./shrincs_bip/shr_bds.c"
+#include "./shrincs_bip/shr_fors.c"
+#include "./shrincs_bip/shr_fxmss.c"
+#include "./shrincs_bip/shr_hash.c"
+#include "./shrincs_bip/shr_pool.c"
+#include "./shrincs_bip/shr_wots.c"
+#include "./shrincs_bip/shr_xmss.c"
+#include "./shrincs_bip/shrincs_bip.c"
 #endif
 #include "./pq_hw_sha.c"
 #include "./slh_dsa/sha2_256.c"
@@ -147,8 +166,14 @@ void __wrap_abort(void);
 #include "./xmss/utils.c"
 #include "./xmss/wots.c"
 #include "./xmss/xmss_commons.c"
-#include "./xmss/xmss_core.c"
+// #include "./xmss/xmss_core.c"     // naive reference: rebuilds the whole (sub)tree from scratch on every sign
+#include "./xmss/xmss_core_fast.c"    // BDS: caches auth path, incrementally updated per sign
 #include "./xmss/xmss.c"
+
+#ifdef CONFIG_JADE_PQ_OPTIMIZE_SPEED
+#pragma GCC pop_options
+#endif
+
 #include "./process/update_pinserver.c"
 #ifdef CONFIG_ETH_USE_OPENETH
 #include "./qemu/qemu_display.c"

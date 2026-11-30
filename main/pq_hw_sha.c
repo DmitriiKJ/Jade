@@ -12,8 +12,9 @@
 #ifdef CONFIG_JADE_PQ_HW_SHA
 
 #include <esp_timer.h>
-#include <hal/sha_types.h>
-#include <sha/sha_core.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include "pq_sha_compat.h"
 #include <soc/soc_caps.h>
 
 #if !SOC_SHA_SUPPORT_RESUME
@@ -22,6 +23,17 @@
 
 /* Nesting depth of pq_hw_sha_begin()/end() pairs. */
 static int s_hold_depth = 0;
+/* The task that took the hold.  There is one SHA engine, and its registers are
+ * loaded and read back over several steps, so only this task may drive it.
+ * The signature schemes also hash on the other core (leaf and FORS-tree pools);
+ * those tasks are not the holder, and so compress in software alongside it. */
+static TaskHandle_t s_holder = NULL;
+
+/* True if a hold is in place that belongs to some other task. */
+static inline bool held_by_another_task(void)
+{
+    return s_hold_depth > 0 && xTaskGetCurrentTaskHandle() != s_holder;
+}
 /* Set while the hold is temporarily handed back by pq_hw_sha_suspend(). */
 static bool s_suspended = false;
 /* Compressions since the peripheral was last handed back, for the periodic
@@ -57,10 +69,11 @@ static void bench_hold_ended(void)
 
 void pq_hw_sha_begin(void)
 {
-    if (PQ_HW_BENCH_DISABLED()) {
+    if (PQ_HW_BENCH_DISABLED() || held_by_another_task()) {
         return;
     }
     if (s_hold_depth++ == 0) {
+        s_holder = xTaskGetCurrentTaskHandle();
         s_since_yield = 0;
         esp_sha_acquire_hardware();
         esp_sha_set_mode(SHA2_256);
@@ -70,7 +83,7 @@ void pq_hw_sha_begin(void)
 
 void pq_hw_sha_end(void)
 {
-    if (PQ_HW_BENCH_DISABLED()) {
+    if (PQ_HW_BENCH_DISABLED() || held_by_another_task()) {
         return;
     }
     if (s_hold_depth > 0 && --s_hold_depth == 0) {
@@ -84,7 +97,7 @@ void pq_hw_sha_end(void)
 
 void pq_hw_sha_suspend(void)
 {
-    if (s_hold_depth > 0 && !s_suspended) {
+    if (s_hold_depth > 0 && !s_suspended && !held_by_another_task()) {
         esp_sha_release_hardware();
         bench_hold_ended();
         s_suspended = true;
@@ -93,7 +106,7 @@ void pq_hw_sha_suspend(void)
 
 void pq_hw_sha_resume(void)
 {
-    if (s_hold_depth > 0 && s_suspended) {
+    if (s_hold_depth > 0 && s_suspended && !held_by_another_task()) {
         esp_sha_acquire_hardware();
         esp_sha_set_mode(SHA2_256);
         bench_hold_started();
@@ -110,7 +123,7 @@ void pq_hw_sha_yield(void)
 
 bool pq_hw_sha_held(void) { return s_hold_depth > 0; }
 
-bool pq_hw_sha_held_and_active(void) { return s_hold_depth > 0 && !s_suspended; }
+bool pq_hw_sha_held_and_active(void) { return s_hold_depth > 0 && !s_suspended && !held_by_another_task(); }
 
 /*
  * slhdsa-c keeps its SHA-256 context as
@@ -171,7 +184,7 @@ void sha2_256_compress(void* v)
      * Guarding here keeps correctness independent of the bracketing -- a missed
      * pq_hw_sha_begin() costs speed, never a wrong answer or a panic -- for
      * one predictable branch against roughly a thousand cycles of work. */
-    if (s_hold_depth > 0 && !s_suspended) {
+    if (s_hold_depth > 0 && !s_suspended && xTaskGetCurrentTaskHandle() == s_holder) {
 #if CONFIG_JADE_PQ_HW_SHA_YIELD_EVERY > 0
         /* The per-layer progress callback is far too coarse to be the only
          * yield point: measured on an S3 at 240 MHz it leaves the rest of the

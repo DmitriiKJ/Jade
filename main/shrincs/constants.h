@@ -5,7 +5,7 @@
 
 typedef void (*shrincs_progress_cb)(uint16_t value, void *userdata);
 
-#if !defined(SHRINCS_B) && !defined(SHRINCS_L) && !defined(SHRINCS_B32)
+#if !defined(SHRINCS_B) && !defined(SHRINCS_L) && !defined(SHRINCS_B32) && !defined(SHRINCS_W16)
     #define SHRINCS_B
 #endif
 
@@ -39,6 +39,20 @@ typedef void (*shrincs_progress_cb)(uint16_t value, void *userdata);
 #define K      ((uint32_t)11)
 #define M_MAX  ((uint32_t)111)
 #define margin ((uint32_t)10)
+
+#elif defined(SHRINCS_W16)
+
+#define W      ((uint32_t)16)
+#define L      ((uint32_t)32)
+#define SWN    ((uint32_t)240)
+#define HSF    ((uint32_t)255)
+#define HSL    ((uint32_t)24)
+#define D      ((uint32_t)2)
+#define T      ((uint32_t)9245141)
+#define B      ((uint32_t)24)
+#define K      ((uint32_t)6)
+#define M_MAX  ((uint32_t)91)
+#define margin ((uint32_t)7)
 
 #else // SHRINCS_L
 

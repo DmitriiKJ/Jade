@@ -3,7 +3,16 @@
 #include "../jade_tasks.h"
 
 // Comment to make it multithread
-#define CONFIG_FREERTOS_UNICORE 1
+// #define SHRINCS_WOTS_FORCE_UNICORE 1
+
+#if defined(CONFIG_FREERTOS_NUMBER_OF_CORES) && CONFIG_FREERTOS_NUMBER_OF_CORES > 1 \
+    && !defined(SHRINCS_WOTS_FORCE_UNICORE)
+#define SHRINCS_WOTS_MULTICORE 1
+#endif
+
+// Progress steps over the chain loop, instead of one per chain: the bar has
+// only 10 visible slots, so finer steps just repaint without changing anything.
+#define WOTS_PROGRESS_STEPS 20
 
 void base_w(const uint8_t* message, uint8_t* out_buffer) 
 {
@@ -45,57 +54,8 @@ void chain(const uint8_t* m, uint32_t start, uint32_t steps, SHA256_CTX* hash_ct
     }
 }
 
-#ifndef CONFIG_FREERTOS_UNICORE
-
-typedef struct {
-    const uint8_t* sk_seed;
-    SHA256_CTX*    hash_ctx;   // non-const: chain() requires non-const pointer
-    uint8_t        adrs[32];   // independent copy — secondary modifies this freely
-    uint32_t       keypair;
-    uint32_t       wots_hash;
-    uint32_t       wots_prf;
-    uint8_t        (*pk)[N];   // pk[L][N] in caller's stack, each slot written by one worker
-    volatile uint32_t next_i;  // shared work counter — workers pull the next free chain
-    TaskHandle_t   primary_handle;
-} wots_pk_chain_ctx_t;
-
-// Pulls chain indices from the shared counter until all L chains are claimed.
-// Self-balancing: if one core is slowed (eg. GUI repaints), the other picks up more chains.
-static void wots_pk_chain_worker(wots_pk_chain_ctx_t* ctx, uint8_t* adrs)
-{
-    uint32_t i;
-    while ((i = __atomic_fetch_add(&ctx->next_i, 1, __ATOMIC_RELAXED)) < L)
-    {
-        setTypeAndClear(adrs, ctx->wots_prf);
-        setKeyPairAddress(adrs, ctx->keypair);
-        setChainAddress(adrs, i);
-
-        SHA256_CTX c;
-        sha256_init_ctx(&c);
-        sha256_copy_ctx(&c, ctx->hash_ctx);
-        sha256_add_to_ctx(&c, adrs, 32);
-        sha256_add_to_ctx(&c, ctx->sk_seed, N);
-        uint8_t sk_i[N];
-        sha256_finalize(&c, sk_i);
-
-        setTypeAndClear(adrs, ctx->wots_hash);
-        setKeyPairAddress(adrs, ctx->keypair);
-        setChainAddress(adrs, i);
-
-        chain(sk_i, 0, W - 1, ctx->hash_ctx, adrs, ctx->pk[i]);
-    }
-}
-
-static void wots_pk_chain_secondary(void* arg)
-{
-    wots_pk_chain_ctx_t* ctx = (wots_pk_chain_ctx_t*)arg;
-    wots_pk_chain_worker(ctx, ctx->adrs);
-    xTaskNotifyGive(ctx->primary_handle);
-    vTaskDelete(NULL);
-}
-
-#endif // !CONFIG_FREERTOS_UNICORE
-
+/* NOTE: deliberately serial - parallelization happens one level up, across
+ * whole leaves (see uxmss_leaf_pool_worker() in main/shrincs/uxmss.c). */
 void wots_pk_gen(const uint8_t* sk_seed, SHA256_CTX* hash_ctx, uint8_t* adrs, uint32_t keypair, uint32_t sf, uint8_t* out)
 {
     uint32_t WOTS_HASH, WOTS_PK, WOTS_PRF_TYPE;
@@ -114,30 +74,6 @@ void wots_pk_gen(const uint8_t* sk_seed, SHA256_CTX* hash_ctx, uint8_t* adrs, ui
 
     uint8_t pk[L][N];
 
-#ifndef CONFIG_FREERTOS_UNICORE
-    wots_pk_chain_ctx_t sctx = {
-        .sk_seed       = sk_seed,
-        .hash_ctx      = hash_ctx,
-        .keypair       = keypair,
-        .wots_hash     = WOTS_HASH,
-        .wots_prf      = WOTS_PRF_TYPE,
-        .pk            = pk,
-        .next_i        = 0,
-        .primary_handle = xTaskGetCurrentTaskHandle(),
-    };
-    memcpy(sctx.adrs, adrs, 32);
-
-    const BaseType_t chain_task_ret = xTaskCreatePinnedToCore(
-        wots_pk_chain_secondary, "wots_pk",
-        2048, &sctx, JADE_TASK_PRIO_TEMPORARY,
-        NULL, JADE_CORE_SECONDARY);
-
-    // Primary pulls from the same pool; if task creation failed it just does all L chains
-    wots_pk_chain_worker(&sctx, adrs);
-
-    if (chain_task_ret == pdPASS)
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-#else
     for (uint32_t i = 0; i < L; i++)
     {
         setTypeAndClear(adrs, WOTS_PRF_TYPE);
@@ -160,8 +96,7 @@ void wots_pk_gen(const uint8_t* sk_seed, SHA256_CTX* hash_ctx, uint8_t* adrs, ui
 
         chain(sk_i, 0, W - 1, hash_ctx, adrs, pk[i]);
     }
-#endif
-    
+
     setTypeAndClear(adrs, WOTS_PK);
     setKeyPairAddress(adrs, keypair);
 
@@ -179,7 +114,7 @@ void wots_pk_gen(const uint8_t* sk_seed, SHA256_CTX* hash_ctx, uint8_t* adrs, ui
     sha256_finalize(&ctx, out);
 }
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SHRINCS_WOTS_MULTICORE
 
 typedef struct {
     const SHA256_CTX* ctx_base; // read-only: hash_ctx||adrs||message, cloned each iteration
@@ -235,7 +170,7 @@ static void wots_grind_secondary(void* arg)
     vTaskDelete(NULL);
 }
 
-#endif // !CONFIG_FREERTOS_UNICORE
+#endif // SHRINCS_WOTS_MULTICORE
 
 uint32_t wots_grind(const uint8_t* message, uint32_t message_len, SHA256_CTX* hash_ctx, uint8_t* adrs, uint32_t keypair, uint8_t* msg_out, uint32_t sf, uint32_t swn, shrincs_progress_cb cb, void *cb_ud, uint16_t prog_start, uint16_t prog_end)
 {
@@ -260,7 +195,7 @@ uint32_t wots_grind(const uint8_t* message, uint32_t message_len, SHA256_CTX* ha
     bool primary_found = false;
     uint8_t primary_msg[L];
 
-#ifndef CONFIG_FREERTOS_UNICORE
+#ifdef SHRINCS_WOTS_MULTICORE
     // Dual-core: secondary task takes odd ctrs, primary takes even ctrs
     wots_grind_ctx_t pctx = {
         .ctx_base       = &ctx_base,
@@ -391,7 +326,7 @@ uint32_t wots_grind(const uint8_t* message, uint32_t message_len, SHA256_CTX* ha
 
     if (primary_found) memcpy(msg_out, primary_msg, L);
 
-#endif // CONFIG_FREERTOS_UNICORE
+#endif // SHRINCS_WOTS_MULTICORE
 
     sha256_free_ctx(&ctx_base);
     return result_ctr;
@@ -475,7 +410,7 @@ void wots_sign(const uint8_t* message, uint32_t message_len, const uint8_t* sk_s
     uint8_t msg[L];
     uint16_t mid = (uint16_t)((uint32_t)prog_start + ((uint32_t)(prog_end - prog_start) * 8 / 10));
     uint32_t ctr = wots_grind(digest, N, hash_ctx, adrs, keypair, msg, sf, swn, cb, cb_ud, prog_start, mid);
-    cb(mid, cb_ud);
+    if (cb) cb(mid, cb_ud);
 
     memcpy(out, r, R_LEN);
     uint32_t offset = R_LEN;
@@ -484,6 +419,8 @@ void wots_sign(const uint8_t* message, uint32_t message_len, const uint8_t* sk_s
     REVERSE32(ctr, ctr_be);
     memcpy(out + offset, (const uint8_t*)&ctr_be, 4);
     offset += 4;
+
+    uint32_t reported = 0;
 
     for (uint32_t i = 0; i < L; i++)
     {
@@ -510,8 +447,17 @@ void wots_sign(const uint8_t* message, uint32_t message_len, const uint8_t* sk_s
         memcpy(out + offset, tmp, N);
         offset += N;
 
-        if (cb) cb((uint16_t)(mid + (uint32_t)(prog_end - mid) * (i + 1) / L), cb_ud);
+        if (cb)
+        {
+            const uint32_t step = (i + 1) * WOTS_PROGRESS_STEPS / L;
+            if (step > reported)
+            {
+                reported = step;
+                cb((uint16_t)(mid + (uint32_t)(prog_end - mid) * step / WOTS_PROGRESS_STEPS), cb_ud);
+            }
+        }
     }
+    if (cb && reported < WOTS_PROGRESS_STEPS) cb(prog_end, cb_ud);
 }
 
 uint32_t wots_pk_from_sig(const uint8_t* sig, const uint8_t* message, uint32_t message_len, const uint8_t* pk_root, SHA256_CTX* hash_ctx, uint8_t* adrs, uint32_t keypair, uint32_t sf, uint32_t is_internal, uint32_t swn, uint8_t* out)

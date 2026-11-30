@@ -33,8 +33,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <hal/sha_ll.h>
-#include <hal/sha_types.h>
-#include <sha/sha_core.h>
+#include "pq_sha_compat.h"
 
 #include "slh_dsa/plat_local.h"
 #include "slh_dsa/sha2_api.h"

@@ -44,6 +44,15 @@ menu "Blockstream Jade"
             to a few milliseconds; at the default it costs well under 1% of the
             operation.
 
+    config JADE_PQ_OPTIMIZE_SPEED
+        bool "Build the post-quantum signature schemes with -O3"
+        default y
+        help
+            Compile SLH-DSA, SHRINCS and XMSS for speed while the rest of the
+            firmware keeps the project-wide optimisation level.  Costs some
+            flash; the gain depends on how much of the time goes to the SHA
+            accelerator rather than to the code around it.
+
     config JADE_PQ_BENCH
         bool "Run post-quantum hash benchmarks and known-answer tests at boot"
         depends on JADE_PQ_HW_SHA
